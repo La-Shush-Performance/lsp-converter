@@ -42,6 +42,12 @@ const UPRIGHT_DEG: f32 = 25.0;
 const FACING_DEG: f32 = 50.0;
 const GRID_NEAR: f32 = 40.0;
 const PIT_NEAR: f32 = 8.0;
+/// Ours: line points further than this above or below a spawn are another
+/// road (Chicago's start straight runs 7.9 m over a later part of its lap,
+/// 1 m off its grid in plan). On the spawn's own road the line is well
+/// under a metre off its height: the car 0.05 m and the line ~0.4 m over
+/// the road, plus the camber across a grid 12 m wide.
+const LEVEL: f32 = 3.0;
 
 #[derive(Clone, Copy)]
 struct Xf {
@@ -115,15 +121,14 @@ fn tangent_err(pts: &[[f32; 3]], p: [f32; 3], f: [f32; 3]) -> Option<(f32, f32)>
     if pts.len() < 2 {
         return None;
     }
-    let (mut bi, mut bd) = (0, f32::INFINITY);
-    for (i, q) in pts.iter().enumerate() {
-        let d = (q[0] - p[0]).powi(2) + (q[2] - p[2]).powi(2);
-        if d < bd {
-            bd = d;
-            bi = i;
-        }
-    }
-    let (a, b) = if bi + 1 < pts.len() { (pts[bi], pts[bi + 1]) } else { (pts[bi - 1], pts[bi]) };
+    // the nearest point in plan on the spawn's own level (LEVEL), else on any
+    let nearest = |own_level: bool| -> Option<(usize, f32)> {
+        pts.iter().enumerate().filter(|(_, q)| !own_level || (q[1] - p[1]).abs() <= LEVEL)
+            .map(|(i, q)| (i, (q[0] - p[0]).powi(2) + (q[2] - p[2]).powi(2)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+    };
+    let (bi, bd) = nearest(true).or_else(|| nearest(false))?;
+    let (a, b) =if bi + 1 < pts.len() { (pts[bi], pts[bi + 1]) } else { (pts[bi - 1], pts[bi]) };
     let t = [b[0] - a[0], b[2] - a[2]];
     let (tl, fl) = ((t[0] * t[0] + t[1] * t[1]).sqrt(), (f[0] * f[0] + f[2] * f[2]).sqrt());
     if tl < 1e-6 || fl < 1e-6 {
@@ -266,5 +271,27 @@ mod tests {
         let f = w.col(2);
         assert!(w.col(1)[1] > 0.99);
         assert!((f[0].atan2(f[2]).to_degrees() - 114.8).abs() < 0.5, "{f:?}");
+    }
+
+    #[test]
+    fn spawn_faces_its_own_road_not_the_one_under_it() {
+        // acu_chicago_street: the start straight (heading -105 deg, y 5.5)
+        // runs over a later part of the lap (heading -177 deg, y -1.55);
+        // AC_START_5 sits 1.1 m off that lower line in plan
+        let own: Vec<[f32; 3]> = vec![[341.47, 5.46, -20.79], [334.11, 5.49, -22.70], [326.69, 5.53, -24.64], [319.3, 5.57, -26.6]];
+        let under: Vec<[f32; 3]> = vec![[323.93, -1.55, -10.90], [323.81, -1.55, -15.53], [323.54, -1.55, -21.65], [323.11, -1.55, -27.88]];
+        let mut lap = own.clone();
+        lap.extend(&under);
+        let spawn = [324.58, 6.34, -21.91];
+        let yaw = (-102.6f32).to_radians();
+        let fwd = [yaw.sin(), 0.0, yaw.cos()];
+        let (d, ang) = tangent_err(&lap, spawn, fwd).unwrap();
+        assert!(ang < 10.0 && d < 4.0, "{d} m, {ang} deg");
+        // a spawn facing backwards on its own road is still caught
+        let (_, back) = tangent_err(&lap, spawn, [-fwd[0], 0.0, -fwd[2]]).unwrap();
+        assert!(back > 170.0, "{back}");
+        // with no line on its level it falls back to the nearest in plan
+        let (d, ang) = tangent_err(&under, spawn, fwd).unwrap();
+        assert!(d < 2.0 && ang > FACING_DEG, "{d} m, {ang} deg");
     }
 }
