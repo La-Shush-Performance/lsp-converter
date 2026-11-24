@@ -229,14 +229,21 @@ fn resample(points: &[[f32; 3]], step: f32) -> Vec<[f32; 3]> {
     out
 }
 
+/// Written first into the output folder and removed once the track is
+/// finished: a folder holding it is what a stopped or failed run left, which
+/// the next run may replace.
+const UNFINISHED: &str = "aceconv-unfinished.txt";
+
 fn clean_out(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    // only ever replace a folder this converter wrote
-    if !dir.join("ui").join("track_decl.json").is_file() {
+    // only ever replace a folder this converter wrote: a finished track (its
+    // rows) or what a stopped run left (its marker)
+    if !dir.join("ui").join("track_decl.json").is_file() && !dir.join(UNFINISHED).is_file() {
         if std::fs::read_dir(dir)?.next().is_some() {
-            bail!("{} exists and was not written by aceconv (no ui\\track_decl.json) - not replacing it", dir.display());
+            bail!("{} exists and was not written by aceconv (no ui\\track_decl.json) - not replacing it. \
+                If an earlier conversion of this track stopped part way, delete that folder and convert again.", dir.display());
         }
         return Ok(());
     }
@@ -310,6 +317,8 @@ pub fn convert(src_dir: &Path, out_root: &Path, opt: &Options) -> Result<Convert
     }
     let out = out_root.join(&id);
     clean_out(&out)?;
+    std::fs::create_dir_all(&out)?;
+    std::fs::write(out.join(UNFINISHED), "aceconv is writing this track, or a run stopped part way: the next conversion replaces this folder.\n")?;
     std::fs::create_dir_all(out.join("containers"))?;
     std::fs::create_dir_all(out.join("ui"))?;
     let (display, layout_names) = names(&scan);
@@ -707,6 +716,7 @@ pub fn convert(src_dir: &Path, out_root: &Path, opt: &Options) -> Result<Convert
     report.push(format!("  albedo (as `aceconv albedo` measures it: median linear luma by class): {}", med.join(", ")));
     report.push(format!("  {:.1} s", t0.elapsed().as_secs_f64()));
     std::fs::write(out.join("ui").join("convert_report.txt"), report.join("\n"))?;
+    std::fs::remove_file(out.join(UNFINISHED))?;
     Ok(Converted { id, dir: out, report })
 }
 
@@ -735,5 +745,37 @@ mod tests {
         // the ideal line keeps every point and the stock half car width
         assert_eq!(es[3].actor.1.sub(1).unwrap().subs(3).len(), 51);
         assert_eq!(es[3].actor.1.sub(1).unwrap().f32(11), Some(crate::track::ai::HALF_CAR_WIDTH));
+    }
+
+    #[test]
+    fn clean_out_replaces_only_our_folders() {
+        let root = std::env::temp_dir().join(format!("aceconv_clean_{}", std::process::id()));
+        let fill = |name: &str, marker: Option<&str>| -> PathBuf {
+            let d = root.join(name);
+            std::fs::create_dir_all(d.join("ui")).unwrap();
+            std::fs::create_dir_all(d.join("textures")).unwrap();
+            std::fs::write(d.join("textures").join("a.texture"), b"x").unwrap();
+            if let Some(m) = marker {
+                std::fs::write(d.join(m), b"x").unwrap();
+            }
+            d
+        };
+        // a finished track
+        let done = fill("done", Some("ui/track_decl.json"));
+        clean_out(&done).unwrap();
+        assert!(!done.exists());
+        // what a stopped run left: no rows yet, only the marker
+        let stopped = fill("stopped", Some(UNFINISHED));
+        clean_out(&stopped).unwrap();
+        assert!(!stopped.exists());
+        // someone else's folder stays
+        let other = fill("other", None);
+        assert!(clean_out(&other).is_err());
+        assert!(other.join("textures").join("a.texture").is_file());
+        // an empty folder is fine as it is
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        clean_out(&empty).unwrap();
+        std::fs::remove_dir_all(&root).ok();
     }
 }
