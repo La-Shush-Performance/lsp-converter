@@ -48,6 +48,10 @@ const PIT_NEAR: f32 = 8.0;
 /// under a metre off its height: the car 0.05 m and the line ~0.4 m over
 /// the road, plus the camber across a grid 12 m wide.
 const LEVEL: f32 = 3.0;
+/// Ours: a pit slot this near a pit-lane spline belongs to the lane and must
+/// lie in a pit lane zone (further away: parking places, stock
+/// Touristenfahrten's car park).
+const SLOT_REACH: f32 = 15.0;
 
 #[derive(Clone, Copy)]
 struct Xf {
@@ -151,6 +155,7 @@ pub fn check(track: &str, rows: &[Row], main: &[u8], read: &dyn Fn(&str) -> Opti
     layouts.dedup();
     let mut cache: BTreeMap<String, Option<Vec<Msg>>> = BTreeMap::new();
     let mut checked_spawns: std::collections::BTreeSet<String> = Default::default();
+    let mut zone_checked: std::collections::BTreeSet<String> = Default::default();
     for l in layouts {
         let base: Vec<&&Row> = mine.iter().filter(|x| x.layout == l && x.base).collect();
         for (mode, _) in MODES {
@@ -159,6 +164,8 @@ pub fn check(track: &str, rows: &[Row], main: &[u8], read: &dyn Fn(&str) -> Opti
             files.extend(row.containers.iter());
             let mut splines: Vec<Spline> = Vec::new();
             let mut spawns: Vec<Spawn> = Vec::new();
+            // polygons of the session's pit lane zones (ZoneData instance f101)
+            let mut pit_zones: Vec<Vec<[f32; 3]>> = Vec::new();
             for f in files {
                 let key = f.to_lowercase();
                 if !key.ends_with(".scene") {
@@ -178,6 +185,15 @@ pub fn check(track: &str, rows: &[Row], main: &[u8], read: &dyn Fn(&str) -> Opti
                     } else if let Some(sp) = actor.sub(104) {
                         let types = sp.bytes(6).map(crate::io::pb::varints).unwrap_or_default();
                         spawns.push(Spawn { name, container: f.clone(), xf: ex, types });
+                    } else if let Some(zd) = actor.sub(112).and_then(|z| z.sub(1000)) {
+                        if zd.subs(2).iter().any(|i| i.sub(101).is_some()) {
+                            for g in zd.subs(1) {
+                                let poly: Vec<[f32; 3]> = g.subs(1).into_iter().map(|c| ex.apply(Xf::of(Some(c)).t)).collect();
+                                if poly.len() >= 3 {
+                                    pit_zones.push(poly);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -250,7 +266,25 @@ pub fn check(track: &str, rows: &[Row], main: &[u8], read: &dyn Fn(&str) -> Opti
                     }
                 }
             }
-            summary.push(format!("{what}: limits {}/{} ideal {} | {n} spawns checked, {bad} bad", lefts.len(), rights, ideal.map(|s| s.name.as_str()).unwrap_or("-")));
+            // a pit slot of the lane (within SLOT_REACH of a pit-lane spline)
+            // lies inside a pit lane zone: a car spawned outside them is
+            // "exited to pitlane", the pit menu never opens and the loading
+            // curtain stays up (acu_chicago_street slot 0, 24 Nov 2026)
+            let mut outside = 0;
+            if !pit_zones.is_empty() {
+                for s in spawns.iter().filter(|s| s.types.contains(&4) && !s.types.contains(&3)) {
+                    let near = pit_lines.iter().flat_map(|li| li.pts.iter())
+                        .map(|q| ((q[0] - s.xf.t[0]).powi(2) + (q[2] - s.xf.t[2]).powi(2)).sqrt()).fold(f32::INFINITY, f32::min);
+                    if near > SLOT_REACH || pit_zones.iter().any(|z| crate::track::pits::inside(z, s.xf.t)) {
+                        continue;
+                    }
+                    if zone_checked.insert(format!("{}|{}", s.container.to_lowercase(), s.name)) {
+                        outside += 1;
+                        r.err(format!("{what}: pit slot {} in {} ({near:.1} m off the pit lane) is outside every pit lane zone - a car spawned there never gets the pit menu and the loading screen stays up", s.name, short(&s.container)));
+                    }
+                }
+            }
+            summary.push(format!("{what}: limits {}/{} ideal {} | {n} spawns checked, {bad} bad, {outside} pit slots outside the pit lane zones ({} zones)", lefts.len(), rights, ideal.map(|s| s.name.as_str()).unwrap_or("-"), pit_zones.len()));
         }
     }
     summary

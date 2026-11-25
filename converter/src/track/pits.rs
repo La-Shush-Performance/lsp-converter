@@ -30,8 +30,16 @@
 //!   main zone, exit = main zone to the spline end.
 //! - Width: each side reaches to the wall the pit spline measured, 0.2 m
 //!   short, clamped to 2.5..7 m.
+//! - Pit slots: the main zone must hold every pit slot of the lane (the
+//!   Start Pos slots within 15 m of the pit spline). A car spawned in a
+//!   slot outside it is "exited to pitlane": the game never opens the pit
+//!   menu and the loading curtain stays up (acu_chicago_street, slot 0 at
+//!   7.6 m, 0.1 m past the 7 m clamp). So the main zone runs from 3
+//!   samples before the first slot to 3 after the last at least, and on
+//!   each side holding slots reaches 2.5 m past the furthest one; a slot
+//!   still outside the drawn polygon widens its side 1 m more (3 tries).
 //! - Polygons: both edges sampled every 5 m, Douglas-Peucker at 0.5 m,
-//!   at most 24 corners.
+//!   at most 30 corners (stock: 4..31).
 //! - Safety-car line 2: across the ideal line where the pit lane rejoins
 //!   it, the ideal line's kerb width + 2 m each side, 1 m deep.
 
@@ -42,7 +50,13 @@ use crate::io::pb::{Msg, Val};
 
 const LEAVE: f32 = 2.5;
 const KEEP: f32 = 30.0;
-const MAX_CORNERS: usize = 24;
+const MAX_CORNERS: usize = 30;
+/// Ours: a pit slot belongs to the lane within this distance of its spline
+/// (stock monza: 8 m; further away they are parking places).
+const SLOT_REACH: f32 = 15.0;
+/// Ours: how far the main zone reaches past a slot's centre (half a car's
+/// width and some room).
+const SLOT_MARGIN: f32 = 2.5;
 
 /// Cut the AC1 pit lane to its part off the ideal line (+ 30 m each end).
 pub fn trim(pit: &[[f32; 3]], ideal: &Line) -> Vec<[f32; 3]> {
@@ -71,6 +85,21 @@ pub struct Zones {
     pub sc_line: Option<Vec<[f32; 3]>>,
     pub main_from_surfaces: bool,
     pub main_length: f32,
+    /// (pit slots inside the main zone, pit slots of the lane)
+    pub slots: (usize, usize),
+}
+
+/// Is `p` inside the polygon (xz)?
+pub fn inside(poly: &[[f32; 3]], p: [f32; 3]) -> bool {
+    let mut c = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + n - 1) % n]);
+        if (a[2] > p[2]) != (b[2] > p[2]) && p[0] < (b[0] - a[0]) * (p[2] - a[2]) / (b[2] - a[2]) + a[0] {
+            c = !c;
+        }
+    }
+    c
 }
 
 fn dp(pts: &[[f32; 3]], tol: f32) -> Vec<[f32; 3]> {
@@ -133,13 +162,21 @@ pub fn strip(line: &Line, a: usize, b: usize, width: &dyn Fn(&ai::Sample) -> [f3
     out
 }
 
-/// Mark the pit samples of the main zone and lay out the polygons.
-pub fn zones(pit: &mut Line, ideal: &Line, kinds: &[Kind]) -> Zones {
+/// Mark the pit samples of the main zone and lay out the polygons; the
+/// main zone holds every slot of `slots` (pit Start Pos) near the lane.
+pub fn zones(pit: &mut Line, ideal: &Line, kinds: &[Kind], slots: &[[f32; 3]]) -> Zones {
     let n = pit.samples.len();
     let mut z = Zones::default();
     if n < 4 {
         return z;
     }
+    // the lane's slots: (point, nearest sample, signed offset, + = left)
+    let placed: Vec<([f32; 3], usize, f32)> = slots.iter().filter_map(|&q| {
+        let (k, d) = pit.nearest(q);
+        let s = &pit.samples[k];
+        let x = ai::left_of(s.fwd);
+        (d <= SLOT_REACH).then(|| (q, k, (q[0] - s.pos[0]) * x[0] + (q[2] - s.pos[2]) * x[2]))
+    }).collect();
     let on_pit: Vec<bool> = pit.samples.iter().map(|s| s.surface.map(|k| kinds.get(k) == Some(&Kind::Pit)).unwrap_or(false)).collect();
     let pits = on_pit.iter().filter(|x| **x).count();
     let (ms, me) = if pits >= 5 {
@@ -158,6 +195,11 @@ pub fn zones(pit: &mut Line, ideal: &Line, kinds: &[Kind]) -> Zones {
             _ => (n / 4, 3 * n / 4),
         }
     };
+    // the main zone runs over every slot
+    let (ms, me) = match (placed.iter().map(|p| p.1).min(), placed.iter().map(|p| p.1).max()) {
+        (Some(a), Some(b)) => (ms.min(a.saturating_sub(3)), me.max(b + 3)),
+        _ => (ms, me),
+    };
     let ms = ms.clamp(1, n - 3);
     let me = me.clamp(ms + 1, n - 2);
     z.entry = (0, ms);
@@ -168,9 +210,38 @@ pub fn zones(pit: &mut Line, ideal: &Line, kinds: &[Kind]) -> Zones {
         s.pit = true;
     }
     let width = |s: &ai::Sample| [(s.walls[0] - 0.2).clamp(2.5, 7.0), (s.walls[1] - 0.2).clamp(2.5, 7.0)];
-    for (name, (a, b)) in [("pitlane_entry", z.entry), ("pitlane_main", z.main), ("pitlane_exit", z.exit)] {
-        z.polygons.push((name.to_string(), strip(pit, a, b, &width, 5.0)));
+    // and reaches past the furthest slot on each side holding one
+    let mut need = [0.0f32; 2];
+    for &(_, _, off) in &placed {
+        let side = if off >= 0.0 { 0 } else { 1 };
+        need[side] = need[side].max(off.abs() + SLOT_MARGIN);
     }
+    let mut main = Vec::new();
+    for _ in 0..4 {
+        let main_width = |s: &ai::Sample| {
+            let w = width(s);
+            [w[0].max(need[0]), w[1].max(need[1])]
+        };
+        main = strip(pit, ms, me, &main_width, 5.0);
+        let mut widen = [false; 2];
+        for &(q, _, off) in &placed {
+            if !inside(&main, q) {
+                widen[if off >= 0.0 { 0 } else { 1 }] = true;
+            }
+        }
+        if widen == [false; 2] {
+            break;
+        }
+        for side in 0..2 {
+            if widen[side] {
+                need[side] += 1.0;
+            }
+        }
+    }
+    z.slots = (placed.iter().filter(|p| inside(&main, p.0)).count(), placed.len());
+    z.polygons.push(("pitlane_entry".to_string(), strip(pit, z.entry.0, z.entry.1, &width, 5.0)));
+    z.polygons.push(("pitlane_main".to_string(), main));
+    z.polygons.push(("pitlane_exit".to_string(), strip(pit, z.exit.0, z.exit.1, &width, 5.0)));
     // safety-car line 2 where the pit lane rejoins the ideal line
     let (k, _) = ideal.nearest(pit.samples[n - 1].pos);
     let s = &ideal.samples[k];
@@ -284,10 +355,25 @@ mod tests {
         let t = trim(&pit, &ideal);
         assert!((160.0..200.0).contains(&t[0][0]) && (600.0..640.0).contains(&t[t.len() - 1][0]), "{:?} {:?}", t[0], t[t.len() - 1]);
         let mut pl = ai::build(&t, false, ai::PIT_STEP, &g, &[Kind::Road], true, None);
-        let z = zones(&mut pl, &ideal, &[Kind::Road]);
+        let z = zones(&mut pl, &ideal, &[Kind::Road], &[]);
         assert_eq!(z.polygons.len(), 3);
         assert!(z.polygons.iter().all(|(_, p)| p.len() >= 4 && p.len() <= MAX_CORNERS));
         assert!(pl.samples.iter().filter(|s| s.pit).count() > 50);
+        // boxes 7.6 m to one side (past the 7 m clamp), one beyond the main
+        // zone's end, one far away (a parking place): the main zone holds
+        // the lane's slots, not the parking place
+        let mut boxes: Vec<[f32; 3]> = (0..20).map(|i| [260.0 + i as f32 * 10.0, 0.0, 12.0 + 7.6]).collect();
+        boxes.push([595.0, 0.0, 12.0 + 7.6]);
+        let parking = [400.0, 0.0, 12.0 + 40.0];
+        boxes.push(parking);
+        let mut pl = ai::build(&t, false, ai::PIT_STEP, &g, &[Kind::Road], true, None);
+        let z = zones(&mut pl, &ideal, &[Kind::Road], &boxes);
+        let main = &z.polygons.iter().find(|(n, _)| n == "pitlane_main").unwrap().1;
+        assert_eq!(z.slots, (21, 21));
+        assert!(boxes[..21].iter().all(|b| inside(main, *b)));
+        assert!(!inside(main, parking));
+        // the other side keeps its wall-based width (no wall here: 7 m)
+        assert!(!inside(main, [400.0, 0.0, 12.0 - 8.0]));
         let mut b = SceneBuilder::new("t");
         assert_eq!(write(&mut b, "x", &z).as_deref(), Some("pitlane_zones_x"));
         assert_eq!(b.containers["pitlane_zones_x"].scene.entities.len(), 4);

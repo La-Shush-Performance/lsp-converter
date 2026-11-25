@@ -401,12 +401,12 @@ pub fn convert(src_dir: &Path, out_root: &Path, opt: &Options) -> Result<Convert
         }
         // ---- gameplay: AI splines, pit lane, dynamic track
         let start = sp.grid.first().map(|s| (s.pos, s.fwd));
-        let mut play = super::gameplay::lines(&scan, li, &g, &kinds, start);
+        let pit_spots: Vec<[f32; 3]> = sp.pits.iter().map(|s| s.pos).collect();
+        let mut play = super::gameplay::lines(&scan, li, &g, &kinds, start, &pit_spots);
         for n in &play.notes {
             notes.push(format!("layout {:?}: {n}", l.name));
         }
         report.extend(play.report.drain(..));
-        let pit_spots: Vec<[f32; 3]> = sp.pits.iter().map(|s| s.pos).collect();
         if let Some(r) = super::gameplay::pit_slot_report(&play, &pit_spots) {
             report.push(format!("  layout {:?}: {r}", l.name));
         }

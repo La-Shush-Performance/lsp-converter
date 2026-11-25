@@ -52,8 +52,8 @@ fn closed_of(a: &crate::ac1::ai::AiLine) -> bool {
 
 /// Lines, control points and pit zones of layout `li`. `start` (a grid
 /// slot: position, forward) seeds a traced centre line when the layout has
-/// no AC1 fast lane.
-pub fn lines(scan: &Scan, li: usize, g: &Ground, kinds: &[Kind], start: Option<([f32; 3], [f32; 3])>) -> Play {
+/// no AC1 fast lane; the pit zones hold `pit_slots`.
+pub fn lines(scan: &Scan, li: usize, g: &Ground, kinds: &[Kind], start: Option<([f32; 3], [f32; 3])>, pit_slots: &[[f32; 3]]) -> Play {
     let l = &scan.layouts[li];
     let mut p = Play::default();
     let fast = l.fast_lane.as_ref().filter(|a| a.points.len() > 8);
@@ -96,10 +96,13 @@ pub fn lines(scan: &Scan, li: usize, g: &Ground, kinds: &[Kind], start: Option<(
             p.ideal = Some(ideal);
             return p;
         }
-        let z = pits::zones(&mut pit, &ideal, kinds);
-        p.report.push(format!("  layout {:?}: pit lane {:.0} m (AC1 {:.0} m), limiter zone {:.0} m ({}), start / end {:.1} / {:.1} m off the ideal line",
+        let z = pits::zones(&mut pit, &ideal, kinds, pit_slots);
+        p.report.push(format!("  layout {:?}: pit lane {:.0} m (AC1 {:.0} m), limiter zone {:.0} m ({}), start / end {:.1} / {:.1} m off the ideal line, {} of {} pit slots inside it",
             l.name, pit.length, pl.length(), z.main_length, if z.main_from_surfaces { "IS_PITLANE surfaces" } else { "where the lane leaves the track" },
-            ideal.nearest(pit.samples[0].pos).1, ideal.nearest(pit.samples[pit.samples.len() - 1].pos).1));
+            ideal.nearest(pit.samples[0].pos).1, ideal.nearest(pit.samples[pit.samples.len() - 1].pos).1, z.slots.0, z.slots.1));
+        if z.slots.0 < z.slots.1 {
+            p.notes.push(format!("{} pit slot(s) lie outside the pit lane zone: a car spawned there never gets the pit menu", z.slots.1 - z.slots.0));
+        }
         p.zones = Some(z);
         p.pit = Some(pit);
     } else {
