@@ -80,6 +80,17 @@ const BUMP_DAMPING_UP: f64 = 400.0;
 const BUMP_DAMPING_DOWN: f64 = 500.0;
 const DROOP_MAX: f64 = 0.05;
 
+/// AC1's BUMP_STOP_RATE (N/m) for the coilovers and the setup alike: 50000
+/// where the mod leaves it out or at 0. CSP physics sets it to 0 and keeps
+/// its stops in bumpstops.ini, which EVO has no counterpart for: every RSS
+/// GT-M car's csp set, the one their installers make default (rss_gtm_mercer_v8:
+/// standard set 100000, csp set 0 + bs_t1 / bs_t2 tables). The coilovers
+/// already read 0 as unset, but the setup wrote it as is, so those cars'
+/// setups carried bump stops with no force (OverTake, RSS cars, 21 Nov 2026).
+pub(super) fn bump_stop_rate(s: &Ini, sec: &str) -> f64 {
+    s.num(sec, "BUMP_STOP_RATE").filter(|v| *v > 0.0).unwrap_or(50000.0)
+}
+
 const DWB: [(&str, u32); 8] = [("WBCAR_TOP_FRONT", 1), ("WBCAR_TOP_REAR", 2), ("WBCAR_BOTTOM_FRONT", 3), ("WBCAR_BOTTOM_REAR", 4), ("WBTYRE_TOP", 5), ("WBTYRE_BOTTOM", 6), ("WBCAR_STEER", 7), ("WBTYRE_STEER", 8)];
 const STRUT: [(&str, u32); 7] = [("STRUT_CAR", 1), ("STRUT_TYRE", 2), ("WBCAR_BOTTOM_FRONT", 3), ("WBCAR_BOTTOM_REAR", 4), ("WBTYRE_BOTTOM", 5), ("WBCAR_STEER", 6), ("WBTYRE_STEER", 7)];
 
@@ -382,7 +393,7 @@ pub fn write(c: &mut Ctx) -> Result<()> {
         let mut co = c.cd.sub(2).and_then(|x| x.sub(if a == 0 { 8 } else { 9 })).unwrap_or_default();
         f(&mut co, 1, k);
         pbx::fo(&mut co, 2, s.num(sec, "PROGRESSIVE_SPRING_RATE").filter(|v| *v > 0.0));
-        let stop_rate = s.num(sec, "BUMP_STOP_RATE").filter(|v| *v > 0.0).unwrap_or(50000.0);
+        let stop_rate = bump_stop_rate(&s, sec);
         for (num, range, damping) in [(3u32, up, BUMP_DAMPING_UP), (4u32, dn, BUMP_DAMPING_DOWN)] {
             // damping only where the template's stop has one (stock cars omit it on some stops)
             let template_damped = co.sub(num).map(|b| b.get(6).is_some()).unwrap_or(false);
@@ -571,7 +582,7 @@ fn heave_coilover(s: &Ini, sec: &str, corner: &Msg, k: f64, rest: (f64, f64, f64
     pbx::fo(&mut co, 2, s.num(sec, "PROGRESSIVE_SPRING_RATE").filter(|v| *v > 0.0 && k > 0.0));
     let up = s.num(sec, "BUMPSTOP_UP").unwrap_or(0.08).clamp(0.01, BUMP_MAX).max(x + 0.015);
     let dn = (s.num(sec, "BUMPSTOP_DN").unwrap_or(0.08) + x_ac1).clamp(0.01, DROOP_MAX).max(x.abs() + 0.015);
-    let stop_rate = s.num(sec, "BUMP_STOP_RATE").filter(|v| *v > 0.0).unwrap_or(50000.0);
+    let stop_rate = bump_stop_rate(s, sec);
     for (num, range) in [(3u32, up), (4u32, dn)] {
         let b = co.msg_mut(num)?;
         f(b, 1, range);
@@ -649,7 +660,17 @@ fn roll_balance(spring: [f64; 2], arb: [f64; 2], track: [f64; 2], cg_front: f64)
 
 #[cfg(test)]
 mod tests {
-    use super::{ac1_rod, critical, heave_coilover, raise_damping, roll_balance, roll_share, sag, tilt_for_ac1_antisquat};
+    use super::{ac1_rod, bump_stop_rate, critical, heave_coilover, raise_damping, roll_balance, roll_share, sag, tilt_for_ac1_antisquat};
+
+    #[test]
+    fn bump_stop_rate_reads_csp_zero_as_unset() {
+        use crate::ac1::ini::parse;
+        // rss_gtm_mercer_v8: standard set 100000, csp set 0 (its stops in bumpstops.ini)
+        let s = parse("[FRONT]\nBUMP_STOP_RATE=100000\n[REAR]\nBUMP_STOP_RATE=0\n[HEAVE_FRONT]\nSPRING_RATE=1\n");
+        assert_eq!(bump_stop_rate(&s, "FRONT"), 100000.0);
+        assert_eq!(bump_stop_rate(&s, "REAR"), 50000.0);
+        assert_eq!(bump_stop_rate(&s, "HEAVE_FRONT"), 50000.0);
+    }
 
     #[test]
     fn heave_spring_carries_its_half_of_the_axle() {

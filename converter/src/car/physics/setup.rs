@@ -76,11 +76,17 @@ fn env(item: &str) -> (f64, f64, f64) {
 
 /// A SetupSettingLimits {1 step, 2 min, 3 max, 4 is_modifiable}.
 fn lim(item: &str, value: f64, range: Option<(f64, f64, f64)>) -> Msg {
-    let (emin, emax, estep) = env(item);
+    lim_floor(item, value, range, env(item).0)
+}
+
+/// `lim` with its own floor for the range's minimum in place of the stock
+/// envelope's.
+fn lim_floor(item: &str, value: f64, range: Option<(f64, f64, f64)>, floor: f64) -> Msg {
+    let (_, emax, estep) = env(item);
     let mut m = Msg::default();
     match range {
         Some((lo, hi, step)) => {
-            let lo = lo.max(emin).min(value);
+            let lo = lo.max(floor).min(value);
             let hi = hi.min(emax).max(value);
             f(&mut m, 1, step.max(estep));
             f(&mut m, 2, lo);
@@ -103,11 +109,23 @@ fn lim(item: &str, value: f64, range: Option<(f64, f64, f64)>) -> Msg {
 /// (else the envelope's 75 %, step 1); the default stays 100 %. AC1 stops at
 /// 100 %, but players found converted old cars' brakes weak and asked for
 /// more brake power in the setup (OverTake, elpopo664, 14 Nov 2026).
+/// AC1's minimum holds even below the envelope's 75 % (`brake_power_lim`):
+/// the La Shush Vandal's setup.ini goes down to 70 %, but its converted
+/// setup stopped at 75 %, and a player who found its brakes too strong
+/// there could go no softer (18 Nov 2026). Installed AC1 mods set 50, 70,
+/// 80 or 90 %.
 const BRAKE_POWER_MAX: f64 = 110.0;
 
 fn brake_power_range(ac1: Option<(f64, f64, f64)>) -> (f64, f64, f64) {
     let (lo, _, step) = ac1.unwrap_or((75.0, 100.0, 1.0));
-    (lo.min(100.0), BRAKE_POWER_MAX, step)
+    (lo.clamp(0.0, 100.0), BRAKE_POWER_MAX, step)
+}
+
+/// The brake power limit (default 100 %): `brake_power_range`, its minimum
+/// not raised to the stock envelope's.
+fn brake_power_lim(ac1: Option<(f64, f64, f64)>) -> Msg {
+    let range = brake_power_range(ac1);
+    lim_floor("torque_multiplier", 100.0, Some(range), range.0)
 }
 
 fn ac1_range(s: &Ini, sec: &str, scale: f64) -> Option<(f64, f64, f64)> {
@@ -309,7 +327,7 @@ pub fn write(c: &mut Ctx) -> Result<()> {
     };
     let camber = |a: usize| camber_v[a];
     let toe_lin = |a: usize| si.num(if a == 0 { "FRONT" } else { "REAR" }, "TOE_OUT").unwrap_or(0.0);
-    let bump_rate = |a: usize| si.num(if a == 0 { "FRONT" } else { "REAR" }, "BUMP_STOP_RATE").unwrap_or(50000.0) * 0.01;
+    let bump_rate = |a: usize| super::suspension::bump_stop_rate(&si, if a == 0 { "FRONT" } else { "REAR" }) * 0.01;
     // AC1's DEFAULT_TURBO_ADJUSTMENT is a fraction (every installed car: 0 ..
     // 1, ks_porsche_935_78_moby_dick 0.90); EVO's turbo item is a percent
     // (stock limits 0 .. 100). Read as-is, 1.00 gave the S14 9 Race 1 %
@@ -428,7 +446,7 @@ pub fn write(c: &mut Ctx) -> Result<()> {
         (2, mv(lim("steer_ratio", d.steer_ratio, None))),
         (3, mv(msg(vec![
             (1, mv(lim("front_bias", d.front_bias, bias_range))),
-            (2, mv(lim("torque_multiplier", 100.0, Some(brake_power_range(ac1_range(&s, "BRAKE_POWER_MULT", 1.0)))))),
+            (2, mv(brake_power_lim(ac1_range(&s, "BRAKE_POWER_MULT", 1.0)))),
         ]))),
         (4, mv(msg(vec![
             (1, mv(lim("diff", diff[0], ac1_range(&s, "DIFF_POWER", 0.01)))),
@@ -596,12 +614,28 @@ pub fn write(c: &mut Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::brake_power_range;
+    use super::{brake_power_lim, brake_power_range, lim};
 
     #[test]
     fn brake_power_goes_to_110_from_ac1s_minimum() {
         assert_eq!(brake_power_range(Some((70.0, 100.0, 1.0))), (70.0, 110.0, 1.0));
         assert_eq!(brake_power_range(None), (75.0, 110.0, 1.0));
         assert_eq!(brake_power_range(Some((80.0, 100.0, 5.0))), (80.0, 110.0, 5.0));
+    }
+
+    /// (step, min, max, is_modifiable) of a SetupSettingLimits
+    fn read(m: &crate::io::pb::Msg) -> (f32, f32, f32, bool) {
+        (m.f32(1).unwrap(), m.f32(2).unwrap(), m.f32(3).unwrap(), m.varint(4) == Some(1))
+    }
+
+    #[test]
+    fn brake_power_limit_keeps_ac1s_minimum_below_the_envelope() {
+        // the La Shush Vandal: AC1 70 .. 100, step 1
+        assert_eq!(read(&brake_power_lim(Some((70.0, 100.0, 1.0)))), (1.0, 70.0, 110.0, true));
+        assert_eq!(read(&brake_power_lim(Some((50.0, 100.0, 1.0)))), (1.0, 50.0, 110.0, true));
+        assert_eq!(read(&brake_power_lim(Some((80.0, 100.0, 1.0)))), (1.0, 80.0, 110.0, true));
+        assert_eq!(read(&brake_power_lim(None)), (1.0, 75.0, 110.0, true));
+        // other items still stop at the envelope
+        assert_eq!(read(&lim("front_bias", 58.0, Some((40.0, 80.0, 1.0)))), (1.0, 48.0, 80.0, true));
     }
 }

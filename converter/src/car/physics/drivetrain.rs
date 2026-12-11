@@ -46,6 +46,11 @@
 //! "auto-shift rpm over the limiter"; the 69 stock cars with a redline):
 //! up = GearBoxData.autoshifter.up / engine limiter, down = AiGears
 //! downshift / redline (no stock gearbox carries a down threshold).
+//!
+//! The player's auto-shifter (GearBoxData.autoshifter) takes AC1's UP as
+//! it is, but its `down_rpm_threshold` (f5) is a margin, not AC1's DOWN:
+//! see `down_margin`. The AI's AiGears downshift_rpm is an rpm (stock
+//! medians 0.57 of the redline) and keeps AC1's DOWN.
 
 use anyhow::Result;
 
@@ -333,14 +338,23 @@ pub fn write(c: &mut Ctx) -> Result<()> {
         pbx::b(b, 2, num("AUTOBLIP", "ELECTRONIC", 0.0) > 0.0);
     }
     let up = c.d.shift_up_rpm;
-    let down = c.d.shift_down_rpm;
+    let ac1_down = dt.num("AUTO_SHIFTER", "DOWN").filter(|v| *v > c.d.idle);
+    let margin = ac1_down.and_then(|d| down_margin(up, d, &gears));
     {
         let a = at(&mut c.cd, &[23, 13])?;
         i(a, 1, up.round() as i64);
-        i(a, 5, down.round() as i64);
+        a.remove(5);
+        if let Some(m) = margin {
+            i(a, 5, m);
+        }
         f(a, 3, num("AUTO_SHIFTER", "SLIP_THRESHOLD", 0.95));
         f(a, 4, num("AUTO_SHIFTER", "GAS_CUTOFF_TIME", 0.2));
         a.fields.sort_by_key(|x| x.num);
+    }
+    match (ac1_down, margin) {
+        (Some(d), Some(m)) => c.note(format!("physics: auto-shift down {d:.0} rpm -> a {m} rpm margin under each gear's shift-up landing point (EVO's down_rpm_threshold)")),
+        (Some(d), None) => c.note(format!("physics: auto-shift down {d:.0} rpm sits at or above the shift-up landing points; EVO's own margin ({:.0} rpm) is used", up * EVO_DOWN_MARGIN_OF_UP)),
+        _ => {}
     }
     // DrivetrainData (CarData f3)
     let diffs = diffs(c, &dt, &trac);
@@ -390,6 +404,72 @@ const AUTOCLUTCH_BAND: f64 = 500.0;
 fn autoclutch_band(min: f64, max: f64, idle: f64) -> (f64, f64) {
     let lo = min.max(idle + AUTOCLUTCH_OVER_IDLE);
     (lo, max.max(lo + AUTOCLUTCH_BAND))
+}
+
+/// EVO's own downshift margin when `down_rpm_threshold` is under 10 (every
+/// stock car leaves it unset): 15 % of the shift-up rpm (exe 0x142405410).
+const EVO_DOWN_MARGIN_OF_UP: f64 = 0.15;
+
+/// AC1 shifts down in 2nd at DOWN x 0.65 (acs.exe `AutoShifter::step`).
+const AC1_DOWN_IN_SECOND: f64 = 0.65;
+
+/// AC1's [AUTO_SHIFTER] DOWN as EVO's `down_rpm_threshold` (GearBoxData
+/// autoshifter f5), or None to leave EVO's own margin.
+///
+/// AC1 (acs.exe `AutoShifter::step`, read with acs.pdb) shifts down once
+/// the engine falls below DOWN, an rpm (x 0.65 in 2nd). EVO (auto-shifter
+/// set-up 0x142405410, step 0x1424054d0, 0.9.1) shifts down from gear k
+/// below `up x ratio[k] / ratio[k-1] - threshold`: the rpm at which the
+/// shift would land on the shift-up point, less the threshold. So the
+/// threshold is a margin (EVO's default 15 % of up, about 1000 rpm), and
+/// AC1's DOWN written there (the converter until 21 Nov 2026) made
+/// converted cars hold each gear down to 1000 .. 2000 rpm (OverTake,
+/// timbo1212, 18 Nov: "the downshift margin in the range of 5000-6000
+/// while it should be close to 1000"). The margin that puts EVO's
+/// downshift where AC1's is differs per gear; this is the median over the
+/// gears AC1 shifts down from. The La Shush Street (up 8400, DOWN 5500)
+/// gets 1270, the Momentum (7900, 3800) 2499, the Machine (9500, 7400,
+/// a close-ratio box) 636. Under EVO's floor of 10 (AC1's
+/// DOWN at or above where a downshift lands on the shift-up point) EVO's
+/// own margin stays.
+fn down_margin(up: f64, down: f64, gears: &[f64]) -> Option<i64> {
+    let mut m: Vec<f64> = gears
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0] > 0.0 && w[1] > 0.0)
+        .map(|(k, w)| up * w[1] / w[0] - down * if k == 0 { AC1_DOWN_IN_SECOND } else { 1.0 })
+        .collect();
+    if m.is_empty() {
+        return None;
+    }
+    m.sort_by(|a, b| a.total_cmp(b));
+    let n = m.len();
+    let med = if n % 2 == 1 { m[n / 2] } else { (m[n / 2 - 1] + m[n / 2]) / 2.0 };
+    let med = med.round() as i64;
+    (med >= 10).then_some(med)
+}
+
+#[cfg(test)]
+mod down_margin_tests {
+    use super::down_margin;
+
+    #[test]
+    fn ac1_down_becomes_evos_margin() {
+        // La Shush Street: up 8400, DOWN 5500
+        let street = [3.75, 2.38, 1.72, 1.34, 1.08, 0.88];
+        assert_eq!(down_margin(8400.0, 5500.0, &street), Some(1270));
+        // La Shush Momentum: up 7900, DOWN 3800 (an early-downshifting car)
+        let momentum = [2.6428, 2.0, 1.56, 1.2, 1.0212, 0.7857, 0.64];
+        assert_eq!(down_margin(7900.0, 3800.0, &momentum), Some(2499));
+    }
+
+    #[test]
+    fn a_down_above_the_landing_points_leaves_evos_margin() {
+        // DOWN so high that every downshift lands past the shift-up rpm
+        assert_eq!(down_margin(7000.0, 6900.0, &[3.0, 2.0, 1.5, 1.2]), None);
+        // one gear: nothing to shift down from
+        assert_eq!(down_margin(7000.0, 4000.0, &[1.0]), None);
+    }
 }
 
 #[cfg(test)]
