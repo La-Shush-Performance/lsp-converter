@@ -212,11 +212,22 @@ struct Renamer {
 }
 
 impl Renamer {
+    #[cfg(test)]
     fn new() -> Renamer {
+        Renamer::with_aliases(Vec::new())
+    }
+
+    /// `aliases`: (game path, local path) for LOCAL entries a game update
+    /// renamed (`game_path`), so the stock files' new names land on the same
+    /// local copies
+    fn with_aliases(aliases: Vec<(String, String)>) -> Renamer {
         let mut local_map = HashMap::new();
         for l in LOCAL.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()) {
             let (a, b) = l.split_once('\t').unwrap();
             local_map.insert(a.to_lowercase(), b.to_string());
+        }
+        for (a, b) in aliases {
+            local_map.insert(a.to_lowercase(), b);
         }
         let mut keys: Vec<&String> = local_map.keys().collect();
         keys.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
@@ -602,9 +613,43 @@ fn index(pkg: &Pkg) -> HashMap<String, usize> {
     pkg.entries.iter().enumerate().map(|(i, e)| (e.path.to_lowercase(), i)).collect()
 }
 
+/// RULE: the game's file for a path the donor layout names, also after a
+/// game update renamed it with a suffix. EVO 0.10.0 gave the common_phsx
+/// tyres their load index (`eco_215_35_18.tyre` -> `eco_215_35_18_LI84.tyre`,
+/// and its road / supercar twins), and the Abarth's cardata.car and
+/// tyres_695b.compatibletyres name the new files; read as before, every
+/// conversion stopped at "content.kspkg has no ...eco_215_35_18.tyre" (12 Dec
+/// 2026). The exact path when the game has it (0.9.1), else the one file in
+/// the same folder named `<stem>_<suffix>.<ext>`; None when there is no such
+/// file or more than one.
+fn game_path(idx: &HashMap<String, usize>, path: &str) -> Option<usize> {
+    let l = path.to_lowercase();
+    if let Some(&i) = idx.get(&l) {
+        return Some(i);
+    }
+    let (dir, file) = l.rsplit_once('\\')?;
+    let (stem, ext) = file.rsplit_once('.')?;
+    let pre = format!("{dir}\\{stem}_");
+    let suf = format!(".{ext}");
+    let mut hits = idx.iter().filter(|(k, _)| k.starts_with(&pre) && k.ends_with(&suf) && !k[pre.len()..].contains('\\')).map(|(_, &i)| i);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
 fn read(pkg: &Pkg, idx: &HashMap<String, usize>, path: &str) -> Result<Vec<u8>> {
-    let i = idx.get(&path.to_lowercase()).ok_or_else(|| anyhow!("content.kspkg has no {path} (game update?)"))?;
-    pkg.read(&pkg.entries[*i])
+    let i = game_path(idx, path).ok_or_else(|| anyhow!("content.kspkg has no {path} (game update?)"))?;
+    pkg.read(&pkg.entries[i])
+}
+
+/// (game path, local path) for every LOCAL entry the game now has under a
+/// renamed path (`game_path`): the donor's path renaming then also maps the
+/// stock files' new references onto the same local copies
+fn renamed_locals(pkg: &Pkg, idx: &HashMap<String, usize>) -> Vec<(String, String)> {
+    LOCAL.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty())
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(a, _)| !idx.contains_key(&a.to_lowercase()))
+        .filter_map(|(a, b)| game_path(idx, a).map(|i| (pkg.entries[i].path.clone(), b.to_string())))
+        .collect()
 }
 
 pub struct Built {
@@ -618,7 +663,7 @@ pub struct Built {
 pub fn build(content: &Path) -> Result<Built> {
     let pkg = Pkg::open(content)?;
     let idx = index(&pkg);
-    let r = Renamer::new();
+    let r = Renamer::with_aliases(renamed_locals(&pkg, &idx));
     let mut files = Vec::new();
     for line in LAYOUT.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()) {
         let mut it = line.split('\t');
@@ -781,6 +826,38 @@ mod tests {
         let t: T = vec![(1, s("content\\cars\\x")), (2, N::M(vec![(1, N::V(5)), (3, N::F32(1f32.to_le_bytes()))])), (7, N::B(vec![0, 1, 2]))];
         let b = encode(&t);
         assert_eq!(encode(&parse(&b, 0).unwrap()), b);
+    }
+
+    #[test]
+    fn game_path_finds_a_renamed_tyre() {
+        // EVO 0.10.0: eco_215_35_18.tyre -> eco_215_35_18_LI84.tyre
+        let idx: HashMap<String, usize> = [
+            "content\\cars\\common_phsx\\tyres\\eco\\eco_215_35_18_li84.tyre",
+            "content\\cars\\common_phsx\\tyres\\eco\\tcurve_eco.curve",
+            "content\\cars\\common_phsx\\tyres\\road\\road_215_35_18_li84.tyre",
+            "content\\cars\\common_phsx\\tyres\\road\\road_215_35_18_li85.tyre",
+            "content\\cars\\common_phsx\\tyres\\road\\sub\\supercar_x_li1.tyre",
+        ].iter().enumerate().map(|(i, p)| (p.to_string(), i)).collect();
+        assert_eq!(game_path(&idx, "content\\cars\\common_phsx\\tyres\\eco\\tcurve_eco.curve"), Some(1));
+        assert_eq!(game_path(&idx, "content\\cars\\common_phsx\\tyres\\eco\\eco_215_35_18.tyre"), Some(0));
+        // two candidates: no guess
+        assert_eq!(game_path(&idx, "content\\cars\\common_phsx\\tyres\\road\\road_215_35_18.tyre"), None);
+        assert_eq!(game_path(&idx, "content\\cars\\common_phsx\\tyres\\eco\\eco_205_55_16.tyre"), None);
+        // not from a subfolder
+        assert_eq!(game_path(&idx, "content\\cars\\common_phsx\\tyres\\road\\supercar_x.tyre"), None);
+    }
+
+    #[test]
+    fn renamed_game_path_lands_on_the_local_copy() {
+        let r = Renamer::with_aliases(vec![(
+            "content\\cars\\common_phsx\\tyres\\eco\\eco_215_35_18_LI84.tyre".into(),
+            "content\\cars\\ks_modded_car\\tyres\\eco\\eco_215_35_18.tyre".into(),
+        )]);
+        let out = r.ren(b"content\\cars\\common_phsx\\tyres\\eco\\eco_215_35_18_LI84.tyre", false);
+        assert_eq!(out, b"content\\cars\\ks_modded_car\\tyres\\eco\\eco_215_35_18.tyre".to_vec());
+        // the 0.9.1 name still maps without an alias
+        let out = Renamer::new().ren(b"content\\cars\\common_phsx\\tyres\\eco\\eco_215_35_18.tyre", false);
+        assert_eq!(out, b"content\\cars\\ks_modded_car\\tyres\\eco\\eco_215_35_18.tyre".to_vec());
     }
 
     #[test]
