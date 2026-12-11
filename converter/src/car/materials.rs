@@ -575,8 +575,17 @@ pub struct DetailLayer {
 }
 
 /// A detail tiled this many times or more is laid as a flat layer of its
-/// mean colour (no map, no detail normal: the pattern is millimetres across,
-/// so the colour is all AC1 shows of it), on the one shared base map.
+/// mean colour (no map, no detail normal), on the one shared base map.
+/// Below it a textured detail is the layer's own colour map at AC1's
+/// tiling and every detail keeps its normal map (txNormalDetail), as AC1
+/// draws them. 4000 is the most any stock layer tiles on the Green layer
+/// this uses (EVO 0.9.1's car materials: Green_UVscale p50 40, p90 800,
+/// p99 1200, max 4000; 1406 of 3522 at 100 or more). Until 21 Nov 2026 the
+/// cut was 100, which flattened nearly every interior: rss_gtm_mercer_v8's
+/// plastics, metals, belts and straps (SEAMLESS_PLASTIC, metal_detail_1,
+/// Seamless_Strap and their normal maps at 127..1111) drew as smooth flat
+/// colour over the shading-only INT_2 atlas, "blurry and flat" up close
+/// (the user, 21 Nov). Its INT_Chrome at 222222 stays flat.
 /// History: from 2 Nov it was baked into the base map instead, after the La
 /// Shush Street's EXT_Plastic (white EXT_Skin9 under carbon_fiber2 at 400)
 /// drew white - the Blue-layer bug fixed on 8 Nov (`apply_detail`: Blue
@@ -586,7 +595,7 @@ pub struct DetailLayer {
 /// 14 copies per skin, which held its 8 skins to 1024. A flat diffuse
 /// under its detail still takes the detail as its base map
 /// (`flat_base_detail`).
-pub const FINE_DETAIL: f32 = 100.0;
+pub const FINE_DETAIL: f32 = 4000.0;
 
 /// The variance of an image's colour (sRGB 0..1), sampled.
 pub fn colour_var(d: &Image) -> f32 {
@@ -1604,6 +1613,25 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
             }
             let em = m.prop("ksEmissive").map(|p| p.v3[0].max(p.v3[1]).max(p.v3[2])).unwrap_or(1.0);
             setp(&mut e, "Base_EmissiveIntensity", &[em.clamp(0.2, 4.0)]);
+            // RULE: a blended or alpha-tested AC1 screen part keeps its alpha
+            // as a cut-out, as `generic` does for every other kind. This
+            // branch had none, so rss_gtm_mercer_v8's Display_Icon (blend 1:
+            // the fuel-low and lights icons and the display's text labels)
+            // drew each icon as a solid rectangle over the dash display,
+            // where its twin DISPLAY_ICON_2 on the same texture cut out
+            // (21 Nov 2026, "wrong parts" in the interior)
+            if m.blend_mode == 1 || m.alpha_tested {
+                let a = tex.image(&diffuse, skin.map(|s| s.1)).map(|(img, _, _)| mean(&img)[3]).unwrap_or(1.0);
+                if a < 0.98 {
+                    if let Some(ap) = tex.get(files, &diffuse, Role::Alpha, skin) {
+                        set_slot(&mut e, "Base_OpacityMap", &ap);
+                        setp(&mut e, "Base_HasOpacityMap", &[1.0]);
+                        setp(&mut e, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
+                        let cut = if m.alpha_tested { prop(m, "ksAlphaRef").unwrap_or(0.0).max(0.2) } else { 0.2 };
+                        set_blend(&mut e, 2, cut);
+                    }
+                }
+            }
             e
         }
         Kind::Disc => {
