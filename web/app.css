@@ -207,6 +207,11 @@ header::before{content:"";position:absolute;z-index:-1;inset:0 0 auto;height:90p
 /* ---- the page and its furniture ---------------------------------------------- */
 .page{flex:1;overflow:auto;padding:24px 32px 32px}
 .page > *{max-width:1480px}
+/* a newer build on GitHub (14d-about.js): a quiet bar under the header */
+.updbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px 14px;margin:16px 32px 0;
+  padding:12px 16px;background:var(--graphite);border:1px solid var(--ink-accent)}
+.updbar-text{flex:1;min-width:220px;display:flex;flex-direction:column;gap:3px}
+.updbar-text b{font-weight:700}
 #lspfoot{display:flex;justify-content:space-between;gap:16px;padding:12px 32px;
   border-top:1px solid var(--steel);font:500 10px/1.2 var(--ui);color:var(--dim2);
   text-transform:uppercase;letter-spacing:.32em}

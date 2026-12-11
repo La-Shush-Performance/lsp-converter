@@ -4,9 +4,11 @@ LSP Converter turns Assetto Corsa car mods into Assetto Corsa EVO mods, on
 your own PC, from your own installs of both games. It's made by La Shush
 Performance and it's free.
 
-It does one job. It doesn't host servers, connect to anything online, change
-the game's own install or ship any Kunos content. Everything it builds from
-comes from the copies of AC and AC EVO you already own on Steam.
+It does one job. It doesn't host servers, change the game's own install or
+ship any Kunos content. Everything it builds from comes from the copies of AC
+and AC EVO you already own on Steam. The only thing it asks online is GitHub,
+once when it opens, whether a newer build is out; nothing about you or your
+PC is sent, and Settings can turn it off.
 
 Runs on Windows 10/11 (Edge WebView2 is included with Windows 11).
 

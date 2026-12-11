@@ -174,6 +174,10 @@ pub async fn handle(peer: IpAddr, req: Request) -> Response {
             // ⚠ main.rs tells our own copy on the port by this name
             "name": crate::edition::NAME,
             "version": env!("CARGO_PKG_VERSION"),
+            // this build's stamp (build.rs) and converter fixes revision: the
+            // start-up update check compares the stamp with GitHub's latest release
+            "built": env!("ACECM_BUILT_AT"),
+            "fixes": crate::convert::CONVERTER_FIXES,
             // the GPL's corresponding source: this release's tag in the public repository
             "source": format!("{}/tree/v{}", env!("CARGO_PKG_REPOSITORY"), env!("CARGO_PKG_VERSION")),
         })),

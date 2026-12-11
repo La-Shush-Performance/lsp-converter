@@ -83,7 +83,9 @@ drives.
 ----------
 
 LSP Converter runs on your PC. It doesn't collect your personal information,
-and it doesn't send your cars, files or settings to us or anyone else. If you
+and it doesn't send your cars, files or settings to us or anyone else. When it
+opens, it asks GitHub once whether a newer build is out; that request carries
+nothing about you or your PC, and you can turn it off in Settings. If you
 email us, we use what you send only to answer you.
 
 

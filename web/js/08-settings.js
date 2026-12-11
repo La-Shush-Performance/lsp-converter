@@ -91,4 +91,32 @@ async function settingsPage() {
   }
   redo.onclick = () => showPaths(true);
   showPaths(false);
+
+  // ---- updates (14d-about.js) ---------------------------------------------
+  const uc = el('div', 'card');
+  uc.innerHTML = '<h2>Updates</h2>'
+    + '<div class="tiny dim" style="margin-bottom:10px">When the app opens it asks GitHub '
+    + 'once whether a newer build is out, and shows a Download button if there is. '
+    + 'Nothing about you or this PC is sent.</div>';
+  const ul = el('label', 'chk');
+  const ub = el('input');
+  ub.type = 'checkbox';
+  ub.checked = cfg.check_updates !== false;
+  ub.onchange = async () => {
+    const r = await api('config', { check_updates: ub.checked });
+    if (r && r.error) { toast(r.error, true); return; }
+    toast(ub.checked ? 'Will check for updates when the app opens' : 'Won\'t check for updates');
+  };
+  ul.append(ub, el('span', 'name', 'Check for a newer build when the app opens'));
+  const urow = el('div', 'row wrap');
+  urow.style.marginTop = '10px';
+  const now = el('button', 'sm', 'Check now');
+  now.onclick = async () => {
+    now.disabled = true;
+    await checkForUpdate(true);
+    now.disabled = false;
+  };
+  urow.append(now);
+  uc.append(ul, urow);
+  p.append(uc);
 }

@@ -425,3 +425,5 @@ paintSideStat();
   go(saved && PAGES[saved] ? saved : 'convert');
 }
 bindDropAnywhere();
+// once per start, after the first page is up (14d-about.js)
+setTimeout(() => { checkForUpdate(false); }, 1500);

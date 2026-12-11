@@ -55,6 +55,14 @@ fn bundle() {
     println!("cargo:rerun-if-changed={}", fixes.display());
     let fixes = std::fs::read_to_string(&fixes).map(|s| s.trim().to_string()).unwrap_or_default();
     println!("cargo:rustc-env=ACECM_CONVERTER_FIXES={fixes}");
+    // the app's build stamp (UTC, to the minute, "2026-12-12T05:30Z"): the
+    // update check at start-up compares it with the `lsp-build:` marker in
+    // GitHub's latest release notes (14d-about.js). tools/release-build.ps1
+    // sets LSP_BUILD_STAMP, so each release gets a new one; other builds take
+    // the time this script last ran
+    println!("cargo:rerun-if-env-changed=LSP_BUILD_STAMP");
+    let built = std::env::var("LSP_BUILD_STAMP").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(utc_now);
+    println!("cargo:rustc-env=ACECM_BUILT_AT={built}");
     // deflated: the UI shrinks ~4x
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mut src = String::from("/// (path, deflated bytes, original size)\npub static FILES: &[(&str, &[u8], usize)] = &[\n");
@@ -130,6 +138,23 @@ fn converter(repo: &Path) -> Option<PathBuf> {
         panic!("the converter build made no {}", exe.display());
     }
     Some(exe)
+}
+
+/// The current UTC time as "YYYY-MM-DDTHH:MMZ" (no date crate in the build
+/// dependencies: days since 1970 to a civil date, Howard Hinnant's method).
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}Z", rem / 3600, rem % 3600 / 60)
 }
 
 fn main() {

@@ -25,6 +25,7 @@ async function aboutPage() {
     + '<h2 class="display">Your car.<span class="l2">In EVO.</span></h2>'
     + '<div class="row wrap" style="gap:6px 16px">'
     + '<span class="mono">LSP Converter ' + esc(v.version ? 'v' + v.version : '') + '</span>'
+    + (v.built ? '<span class="mono dim">build ' + esc(v.built) + '</span>' : '')
     + '</div></div>';
   p.append(hero);
   const card = el('div', 'card');
@@ -150,4 +151,101 @@ async function aboutPage() {
   docs.append(row, info, pre);
   p.append(docs);
   if (aboutDoc) show(aboutDoc);
+}
+
+/* ------------------------------------------------------------ updates --- */
+/* Once when the app opens (Settings: Updates turns it off), one anonymous
+   request to GitHub's public "latest release" API for this app's repository:
+   no cookies, no referrer, nothing about this PC. A newer build shows a bar
+   under the header with Download (the zip, in the browser), What's new (the
+   release page) and Later (quiet until a build newer than that one).
+   ⚠ The release keeps tag v1.0.0 and its files are replaced in place, so the
+   tag can't tell builds apart. The release notes carry a hidden marker
+   `<!-- lsp-build: 2026-12-12T05:30Z -->`, the released exe's own stamp
+   (/api/version "built", set by tools/release-build.ps1); without one, the
+   zip's upload time is compared with our build time, with a day of slack. */
+const LSP_RELEASES_API = 'https://api.github.com/repos/La-Shush-Performance/lsp-converter/releases/latest';
+const LSP_RELEASE_ZIP = 'LSP-Converter-windows-x64.zip';
+const UPDATE_LATER_KEY = 'lsp-update-later';
+
+async function latestRelease() {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(LSP_RELEASES_API, {
+      headers: { Accept: 'application/vnd.github+json' },
+      credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: ctrl.signal,
+    });
+    return r.ok ? await r.json() : null;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// {newer, key, when, zip, page}, or null when GitHub or our version is unknown
+async function updateStatus() {
+  const [v, rel] = await Promise.all([api('version'), latestRelease()]);
+  if (!v || !v.built || !rel) return null;
+  const zip = (rel.assets || []).find(a => a.name === LSP_RELEASE_ZIP);
+  const m = /lsp-build:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)/.exec(rel.body || '');
+  const uploaded = zip ? Date.parse(zip.updated_at) : NaN;
+  const mine = Date.parse(v.built);
+  const newer = m ? m[1] > v.built : (!isNaN(uploaded) && !isNaN(mine) && uploaded > mine + 24 * 3600e3);
+  return {
+    newer,
+    key: m ? m[1] : (zip ? zip.updated_at : ''),
+    when: zip ? zip.updated_at : rel.published_at,
+    zip: zip ? zip.browser_download_url : '',
+    page: rel.html_url || 'https://github.com/La-Shush-Performance/lsp-converter/releases/latest',
+  };
+}
+
+function showUpdateBar(s) {
+  const old = document.getElementById('updbar');
+  if (old) old.remove();
+  const bar = el('div', 'updbar');
+  bar.id = 'updbar';
+  bar.setAttribute('role', 'status');
+  const d = new Date(s.when);
+  const day = isNaN(d) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  bar.append(el('div', 'updbar-text',
+    '<b>A newer build of LSP Converter is out' + (day ? ' (' + esc(day) + ')' : '') + '</b>'
+    + '<span class="tiny dim">Download it, close the app, and unzip it in place of this copy. '
+    + 'Your settings and converted cars stay.</span>'));
+  const dl = el('button', 'sm primary', 'Download');
+  dl.onclick = () => openLink(s.zip || s.page);
+  const notes = el('button', 'sm', 'What\'s new');
+  notes.onclick = () => openLink(s.page);
+  const later = el('button', 'sm', 'Later');
+  later.onclick = () => {
+    try { localStorage.setItem(UPDATE_LATER_KEY, s.key); } catch (e) { /* private window: asks again next time */ }
+    bar.remove();
+  };
+  bar.append(dl, notes, later);
+  const hdr = document.querySelector('main > header');
+  if (hdr) hdr.after(bar);
+}
+
+// manual: from Settings (always checks, says what it found, ignores Later)
+async function checkForUpdate(manual) {
+  if (!manual) {
+    const cfg = await api('config');
+    if (cfg && cfg.check_updates === false) return null;
+  }
+  const s = await updateStatus();
+  if (!s) {
+    if (manual) toast('Couldn\'t reach GitHub to check for a newer build', true);
+    return null;
+  }
+  if (!s.newer) {
+    if (manual) toast('You have the latest build');
+    return s;
+  }
+  if (!manual) {
+    try { if (localStorage.getItem(UPDATE_LATER_KEY) === s.key) return s; } catch (e) { /* show it */ }
+  }
+  showUpdateBar(s);
+  return s;
 }

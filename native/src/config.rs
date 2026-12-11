@@ -19,6 +19,8 @@ pub fn defaults() -> Map<String, Value> {
         // the terms version last agreed ("terms 1", TERMS.md's Version
         // line); only a new terms version asks again (16-paint.js)
         "terms_agreed": "",
+        // ask GitHub once at start-up whether a newer build is out (14d-about.js)
+        "check_updates": true,
         // Convert page settings (convert.rs): ac1_root, out_dir, threads, memory_gb
         "convert": {}
     });
