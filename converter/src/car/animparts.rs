@@ -323,6 +323,65 @@ fn slots_for(stem: &str) -> Option<(Vec<u32>, u64)> {
     Some(r)
 }
 
+/// RULE: the actor slot a CSP `[ANIMATION_n]` section's INPUT drives, for
+/// the car animations EVO has a slot for. Many mods move their pedals and
+/// handbrake only through CSP (`INPUT = HANDBRAKE`, `FILE = handbrake.ksanim`):
+/// of the 199 CSP configs installed here on 12 Dec 2026, 58 sections animate
+/// a handbrake, 35 the throttle, 30 the clutch and 29 the brake, and only
+/// `car_*` file names were read, so those parts stood still in EVO (an
+/// OverTake review, 8 Dec: "don't have working wipers or interior
+/// animations"). WIPERS_MODE is left out: it moves the wiper stalk by mode
+/// (`wipers_hand.ksanim`, 12 of 13), not the blades slot 102 sweeps. GAS can
+/// also be an engine-bay throttle body or blower (cm_blower.ksanim): that
+/// part then follows the throttle, as in AC1.
+fn csp_slot(input: &str) -> Option<(Vec<u32>, u64)> {
+    Some(match input.trim().to_uppercase().as_str() {
+        "HANDBRAKE" => (vec![120], 1),
+        "GAS" | "THROTTLE" => (vec![113], 1),
+        "BRAKE" => (vec![114], 1),
+        "CLUTCH" => (vec![115], 1),
+        _ => return None,
+    })
+}
+
+/// The tracks of a car ksanim that MOVE a node with geometry under it (AC1
+/// exporters write every node of the scene into each ksanim, static ones
+/// too); None, with a note, when it is unreadable or moves nothing.
+fn live_tracks(f: &std::path::Path, stem: &str, nodes: &[NodeInfo], by_name: &HashMap<String, usize>, notes: &mut Vec<String>) -> Option<Vec<Track>> {
+    let tracks = match std::fs::read(f).map_err(anyhow::Error::from).and_then(|b| ksanim(&b)) {
+        Ok(t) => t,
+        Err(e) => {
+            notes.push(format!("animation {stem}: unreadable ({e})"));
+            return None;
+        }
+    };
+    let mut odd = 0;
+    let live: Vec<Track> = tracks.into_iter().filter(|t| {
+        let Some(&i) = by_name.get(&t.node.to_lowercase()) else { return false };
+        if t.frames.is_empty() || nodes[i].meshes == 0 {
+            return false;
+        }
+        let moves = t.frames.iter().any(|f| f.iter().zip(&t.frames[0]).any(|(a, b)| (a - b).abs() > 1e-4));
+        // frame 0 must be the node's kn5 pose (else the part would jump)
+        let l = &nodes[i].local;
+        let f0 = &t.frames[0];
+        let off = ((f0[12] - l[12]).powi(2) + (f0[13] - l[13]).powi(2) + (f0[14] - l[14]).powi(2)).sqrt();
+        if moves && off > 0.05 {
+            odd += 1;
+            return false;
+        }
+        moves
+    }).collect();
+    if odd > 0 {
+        notes.push(format!("animation {stem}: {odd} track(s) whose first frame is not the kn5 pose - left out"));
+    }
+    if live.is_empty() {
+        notes.push(format!("animation {stem}: moves no geometry of the kn5 - skipped"));
+        return None;
+    }
+    Some(live)
+}
+
 pub struct Input<'a> {
     pub k: &'a Kn5<'a>,
     pub ac1_dir: &'a std::path::Path,
@@ -342,46 +401,36 @@ pub fn plan(inp: &Input) -> Plan {
     let mut p = Plan::default();
     // ---- car ksanims: which nodes they move
     let mut clips_src: Vec<(String, Vec<u32>, u64, Vec<Track>)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(inp.ac1_dir.join("animations")) {
+    let anim_dir = inp.ac1_dir.join("animations");
+    if let Ok(rd) = std::fs::read_dir(&anim_dir) {
         let mut files: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("ksanim")).unwrap_or(false)).collect();
         files.sort();
         for f in files {
             let stem = f.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             let Some((slots, play)) = slots_for(&stem) else { continue };
-            let tracks = match std::fs::read(&f).map_err(anyhow::Error::from).and_then(|b| ksanim(&b)) {
-                Ok(t) => t,
-                Err(e) => {
-                    p.notes.push(format!("animation {stem}: unreadable ({e})"));
-                    continue;
-                }
-            };
-            // tracks that MOVE a node with geometry under it (AC1 exporters
-            // write every node of the scene into each ksanim, static ones too)
-            let mut odd = 0;
-            let live: Vec<Track> = tracks.into_iter().filter(|t| {
-                let Some(&i) = by_name.get(&t.node.to_lowercase()) else { return false };
-                if t.frames.is_empty() || nodes[i].meshes == 0 {
-                    return false;
-                }
-                let moves = t.frames.iter().any(|f| f.iter().zip(&t.frames[0]).any(|(a, b)| (a - b).abs() > 1e-4));
-                // frame 0 must be the node's kn5 pose (else the part would jump)
-                let l = &nodes[i].local;
-                let f0 = &t.frames[0];
-                let off = ((f0[12] - l[12]).powi(2) + (f0[13] - l[13]).powi(2) + (f0[14] - l[14]).powi(2)).sqrt();
-                if moves && off > 0.05 {
-                    odd += 1;
-                    return false;
-                }
-                moves
-            }).collect();
-            if odd > 0 {
-                p.notes.push(format!("animation {stem}: {odd} track(s) whose first frame is not the kn5 pose - left out"));
+            if let Some(live) = live_tracks(&f, &stem, &nodes, &by_name, &mut p.notes) {
+                clips_src.push((stem, slots, play, live));
             }
-            if live.is_empty() {
-                p.notes.push(format!("animation {stem}: moves no geometry of the kn5 - skipped"));
+        }
+    }
+    // after the car_ files (the first clip per slot wins): the pedals and
+    // handbrake a CSP config animates (`csp_slot`)
+    if let Some((_, secs)) = crate::car::fx::csp_config_at(inp.ac1_dir, &inp.ac1_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) {
+        for s in secs.iter().filter(|s| s.name.to_uppercase().starts_with("ANIMATION")) {
+            let (Some(input), Some(file)) = (s.get("INPUT"), s.get("FILE")) else { continue };
+            let Some((slots, play)) = csp_slot(input) else { continue };
+            let Some(f) = crate::ac1::car::find_ci(&anim_dir, file.trim().trim_matches('"')) else {
+                p.notes.push(format!("animation {}: CSP [{}] names {} - not in the animations folder", input.trim(), s.name, file.trim()));
+                continue;
+            };
+            let stem = f.file_stem().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if clips_src.iter().any(|c| c.0 == stem) {
                 continue;
             }
-            clips_src.push((stem, slots, play, live));
+            if let Some(live) = live_tracks(&f, &stem, &nodes, &by_name, &mut p.notes) {
+                p.notes.push(format!("animation {stem}: driven by CSP input {} ([{}])", input.trim().to_uppercase(), s.name));
+                clips_src.push((stem, slots, play, live));
+            }
         }
     }
     // a later clip for the same slot (car_shift vs car_shift_up) replaces nothing: keep the first per slot
@@ -662,5 +711,20 @@ mod seg_prefix_tests {
         assert!(!seg_prefix("ROOT/0123456789a\u{ffef}x", "ROOT/0123456789ab"));
         assert!(seg_prefix("Root/Wheel/\u{ffef}", "ROOT/WHEEL"));
         assert!(!seg_prefix("ROOT/WHEELS", "ROOT/WHEEL"));
+    }
+}
+
+#[cfg(test)]
+mod csp_slot_tests {
+    use super::csp_slot;
+    #[test]
+    fn csp_inputs_map_to_pedal_and_handbrake_slots() {
+        assert_eq!(csp_slot(" handbrake "), Some((vec![120], 1)));
+        assert_eq!(csp_slot("GAS"), Some((vec![113], 1)));
+        assert_eq!(csp_slot("BRAKE"), Some((vec![114], 1)));
+        assert_eq!(csp_slot("CLUTCH"), Some((vec![115], 1)));
+        // the wiper stalk by mode, not the blades
+        assert_eq!(csp_slot("WIPERS_MODE"), None);
+        assert_eq!(csp_slot("EXTRA_A"), None);
     }
 }
