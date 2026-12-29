@@ -1622,7 +1622,9 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
                 set_slot(&mut e, "Base_BaseColorMap", &p);
             }
             let em = m.prop("ksEmissive").map(|p| p.v3[0].max(p.v3[1]).max(p.v3[2])).unwrap_or(1.0);
-            setp(&mut e, "Base_EmissiveIntensity", &[em.clamp(0.2, 4.0)]);
+            // never over 1: no stock interior light is (129 materials), and at 4
+            // a dash display bloomed at night
+            setp(&mut e, "Base_EmissiveIntensity", &[em.clamp(0.2, 1.0)]);
             // RULE: a blended or alpha-tested AC1 screen part keeps its alpha
             // as a cut-out, as `generic` does for every other kind. This
             // branch had none, so rss_gtm_mercer_v8's Display_Icon (blend 1:

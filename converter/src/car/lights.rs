@@ -467,6 +467,36 @@ fn colour_props(m: &mut Msg) {
     }
 }
 
+/// The most a dial's surface glows on average on a stock car (linear, the
+/// light map times its strength): 0.004..0.104 over 14 stock gauge materials,
+/// median 0.045 (`examples/dashlight.rs`).
+const DIAL_GLOW: f32 = 0.10;
+
+/// A dial's light strength `k` held to what stock dials give off, `glow`
+/// being its picture's mean brightness. Converted dials used the whole
+/// picture as the light at up to 2: "tutto il quadrante", the bloom blinding
+/// at night (OverTake, 16 Nov 2026).
+fn dial_strength(k: f32, glow: f32) -> f32 {
+    if k * glow > DIAL_GLOW { (DIAL_GLOW / glow).max(0.1) } else { k }
+}
+
+/// A digital display by its section or picture name. Stock ones glow like
+/// their face: int_lcd 0.29 on the RX-7 FD and 0.54 on the X-Bow GT2, against
+/// a dial's 0.10 at most.
+fn is_screen(section: &str, picture: &str) -> bool {
+    let file = picture.rsplit('\\').next().unwrap_or(picture);
+    regex::Regex::new(r"(?i)(lcd|display|screen|digit|motec|icon)").unwrap().is_match(&format!("{section} {file}"))
+}
+
+/// A texture this conversion wrote, at 512 texels or less.
+fn written_picture(files: &Files, path: &str) -> Option<crate::io::texture::Image> {
+    let head = files.get(path)?;
+    let mips = files.get(&format!("{path}mips"))?;
+    let page = |i: usize| mips.get(i * 65536..((i + 1) * 65536).min(mips.len())).map(|s| s.to_vec());
+    let (w, h, px, _) = crate::stats::albedo::texture_mip(head, &page, 512)?;
+    Some(crate::io::texture::Image { w, h, px: px.into_iter().flatten().collect() })
+}
+
 /// After the body is written: lamp masks and colours, lamp vertex colours,
 /// backlight materials, the lighting system and the physical lights.
 #[allow(clippy::too_many_arguments)]
@@ -518,11 +548,28 @@ pub fn write(files: &mut Files, id: &str, stem: &str, plan: &Plan, insts: &[Inst
     for s in plan.sections.iter().filter(|s| s.interior) {
         let col = s.parts.iter().find_map(|(ii, _)| lp.backlights.get(&insts[*ii].node.to_lowercase()).copied());
         let Some(col) = col else { continue };
+        // the windscreen or a dial's glass sharing a lit part's section does not glow
+        if matches!(s.kind, Kind::Glass | Kind::GaugeGlass | Kind::Mirror) {
+            continue;
+        }
         let Some((_, _, _, _, mat)) = written.iter().find(|w| w.0 == s.name) else { continue };
         let Some(mut m) = files.get(mat).and_then(|b| Msg::parse(b).ok()) else { continue };
         let h = fx::hue(col);
-        // OURS: AC1 backlight colours are small numbers (0..10); 5 -> 1.0
-        let k = (col[0].max(col[1]).max(col[2]) / 5.0).clamp(0.2, 2.0);
+        // OURS: AC1 backlight colours are small numbers (0..10); 5 -> 1.0,
+        // stock's own strength and the most any stock interior light has
+        let mut k = (col[0].max(col[1]).max(col[2]) / 5.0).clamp(0.2, 1.0);
+        // lit by its picture: a pale dial would glow all over, where stock
+        // light maps light the figures only
+        let picture = get_slot(&m, "Base_BaseColorMap").unwrap_or_default();
+        if is_screen(&s.name, &picture) {
+            // a digital display lights its whole face on stock cars too
+        } else if let Some(img) = written_picture(files, &picture) {
+            let mut l = crate::car::panes::Look::default();
+            for (ii, _) in &s.parts {
+                l.add(&crate::car::panes::look(&insts[*ii], &img));
+            }
+            k = dial_strength(k, l.glow() as f32);
+        }
         set_prop(&mut m, "Base_EmissiveColor", &[h[0], h[1], h[2], 0.0]);
         set_prop(&mut m, "Base_EmissiveIntensity", &[k]);
         if let Some(t) = get_slot(&m, "Base_BaseColorMap") {
@@ -778,6 +825,20 @@ fn lighting_system(tmpl: &Msg, lp: &LampPlan, popups: bool) -> Msg {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn a_dial_glows_no_more_than_a_stock_one() {
+        // figures on black (the 992's light map, 0.033): left as it is
+        assert_eq!(dial_strength(1.0, 0.033), 1.0);
+        // a pale face (La Shush Street's dash decals, 0.37): held to stock's most
+        assert!((dial_strength(1.0, 0.37) * 0.37 - DIAL_GLOW).abs() < 1e-6);
+        // a white one keeps stock's faintest strength
+        assert_eq!(dial_strength(1.0, 1.0), 0.1);
+        assert_eq!(dial_strength(0.2, 0.3), 0.2);
+        // the Mercer's digital panel is told by its picture, a folder name does not count
+        assert!(is_screen("INT_DASH_GLOW", "content\\cars\\ks_x\\texture\\int_display.texture"));
+        assert!(!is_screen("INT_GAUGES_AT_2", "content\\cars\\ks_display_car\\texture\\int_gauges.texture"));
+    }
     #[test]
     fn mask_channels() {
         let s: BTreeSet<Func> = [Func::Low, Func::High].into_iter().collect();

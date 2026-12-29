@@ -30,19 +30,23 @@ const EVEN: f64 = 0.12;
 const WINDOW_M2: f64 = 0.15;
 const COLOURLESS: f64 = 0.12;
 
-/// What a mesh's surface shows: world area, mean alpha, its spread, chroma.
-struct Look {
+/// What a mesh's surface shows: world area, mean alpha, its spread, chroma,
+/// and how much light it gives when lit by its own picture.
+#[derive(Default)]
+pub struct Look {
     area: f64,
     alpha: f64,
     alpha_sq: f64,
     rgb: [f64; 3],
+    glow: f64,
 }
 
 impl Look {
-    fn add(&mut self, o: &Look) {
+    pub fn add(&mut self, o: &Look) {
         self.area += o.area;
         self.alpha += o.alpha;
         self.alpha_sq += o.alpha_sq;
+        self.glow += o.glow;
         for c in 0..3 {
             self.rgb[c] += o.rgb[c];
         }
@@ -58,30 +62,54 @@ impl Look {
         let c = self.rgb.map(|v| v / self.area.max(1e-12));
         c.iter().copied().fold(f64::MIN, f64::max) - c.iter().copied().fold(f64::MAX, f64::min)
     }
+    /// The mean linear brightness of the picture where it is drawn.
+    pub fn glow(&self) -> f64 {
+        self.glow / self.area.max(1e-12)
+    }
 }
 
-/// Area-weighted look of a mesh, sampled at its triangles' centres.
-fn look(i: &Inst, img: &crate::io::texture::Image) -> Look {
-    let mut l = Look { area: 0.0, alpha: 0.0, alpha_sq: 0.0, rgb: [0.0; 3] };
+fn linear(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Area-weighted look of a mesh: each triangle sampled on a grid as fine as
+/// its share of the picture (a dial or a window is often two triangles).
+pub fn look(i: &Inst, img: &crate::io::texture::Image) -> Look {
+    let mut l = Look::default();
+    if img.w == 0 || img.h == 0 {
+        return l;
+    }
     for t in 0..i.mesh.index_count() / 3 {
         let v = [0, 1, 2].map(|j| i.mesh.index(t * 3 + j) as usize);
         let p = v.map(|x| { let q = i.mesh.position(x); frame::xform(&i.world, [q[0] as f64, q[1] as f64, q[2] as f64]) });
-        let q = v.map(|x| i.mesh.uv(x));
+        let q = v.map(|x| { let u = i.mesh.uv(x); [u[0] as f64, u[1] as f64] });
         let (a, b) = ([0, 1, 2].map(|c| p[1][c] - p[0][c]), [0, 1, 2].map(|c| p[2][c] - p[0][c]));
         let ar = ((a[1] * b[2] - a[2] * b[1]).powi(2) + (a[2] * b[0] - a[0] * b[2]).powi(2) + (a[0] * b[1] - a[1] * b[0]).powi(2)).sqrt() * 0.5;
-        let (u, w) = ((q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0);
-        if !ar.is_finite() || !u.is_finite() || !w.is_finite() || img.w == 0 || img.h == 0 {
+        if !ar.is_finite() || q.iter().flatten().any(|x| !x.is_finite()) {
             continue;
         }
-        let x = ((u.rem_euclid(1.0) * img.w as f32) as u32).min(img.w - 1);
-        let y = ((w.rem_euclid(1.0) * img.h as f32) as u32).min(img.h - 1);
-        let at = ((y * img.w + x) * 4) as usize;
-        let c = |k: usize| img.px[at + k] as f64 / 255.0;
-        l.area += ar;
-        l.alpha += ar * c(3);
-        l.alpha_sq += ar * c(3) * c(3);
-        for k in 0..3 {
-            l.rgb[k] += ar * c(k);
+        let texels = ((q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1])).abs() * 0.5 * img.w as f64 * img.h as f64;
+        let n = (texels.sqrt() / 12.0).ceil().clamp(1.0, 24.0) as usize;
+        // n x n equal pieces of the triangle, each at its centre
+        let ar = ar / (n * n) as f64;
+        for r in 0..n {
+            for c in 0..2 * r + 1 {
+                let (up, k) = (c % 2 == 0, (c / 2) as f64);
+                let (w1, w2) = if up { (r as f64 - k + 1.0 / 3.0, k + 1.0 / 3.0) } else { (r as f64 - k - 1.0 / 3.0, k + 2.0 / 3.0) };
+                let (w1, w2) = (w1 / n as f64, w2 / n as f64);
+                let uv = [0, 1].map(|d| q[0][d] + w1 * (q[1][d] - q[0][d]) + w2 * (q[2][d] - q[0][d]));
+                let x = ((uv[0].rem_euclid(1.0) * img.w as f64) as u32).min(img.w - 1);
+                let y = ((uv[1].rem_euclid(1.0) * img.h as f64) as u32).min(img.h - 1);
+                let at = ((y * img.w + x) * 4) as usize;
+                let px = |k: usize| img.px[at + k] as f64 / 255.0;
+                l.area += ar;
+                l.alpha += ar * px(3);
+                l.alpha_sq += ar * px(3) * px(3);
+                for k in 0..3 {
+                    l.rgb[k] += ar * px(k);
+                }
+                l.glow += ar * linear(px(0).max(px(1)).max(px(2))) * px(3);
+            }
         }
     }
     l
@@ -123,7 +151,7 @@ pub fn find(k: &Kn5, insts: &[Inst], f: &Frame, tex: &Tex, skin: Option<&Path>, 
                 panes.insert(i.node.to_lowercase());
             }
         } else {
-            ext.entry(m.name.to_lowercase()).or_insert(Look { area: 0.0, alpha: 0.0, alpha_sq: 0.0, rgb: [0.0; 3] }).add(&l);
+            ext.entry(m.name.to_lowercase()).or_default().add(&l);
         }
     }
     let mut notes = Vec::new();
@@ -223,7 +251,7 @@ mod tests {
 
     #[test]
     fn tint_is_even_and_a_grille_is_not() {
-        let l = |a: &[f64]| Look { area: a.len() as f64, alpha: a.iter().sum(), alpha_sq: a.iter().map(|v| v * v).sum(), rgb: [0.0; 3] };
+        let l = |a: &[f64]| Look { area: a.len() as f64, alpha: a.iter().sum(), alpha_sq: a.iter().map(|v| v * v).sum(), ..Default::default() };
         assert!(l(&[0.48, 0.5, 0.47]).even());
         assert!(!l(&[0.1, 0.9, 0.1, 0.9]).even());
         // clear and solid are neither
