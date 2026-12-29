@@ -55,6 +55,7 @@ Format enum, tile size and import settings (**measured**, most common signature 
 | 30 | R11G11B10F volume | unpaged | | | | | track irradiance volumes |
 
 - Import f2 (on about a third of stock files) is log2(source size / texture size): 1 = half, 2 = quarter, 3 = eighth. The converter records the size it encodes and leaves f2 out.
+- **Sizes.** Every block-compressed stock texture has sides that are multiples of 4 (0 exceptions in 23,700; `examples/texsizes.rs`); only uncompressed ones (format 3, 6, 25) have odd sides. Direct3D 12 takes other sizes only where `UnalignedBlockTexturesSupported` is set, from Windows build 20348 (Microsoft's D3D12_OPTIONS8 page), and EVO uses the Windows runtime. On Windows 10 such a texture fails with "CreateReservedResource failed with error code: 0x80070057" and the game closes while loading the car. `texture::encode` stretches odd sizes up to whole blocks (2048 x 1138 -> 2048 x 1140; UVs keep their place) and `check` / `check-car` report any that is not.
 - Source f6 is 5 on most stock files (2, 3, 25, 28 also occur); the converter always hands the encoder RGBA8 and writes 5.
 - The full per-format signature table is in `stockstats\stockstats.json`, `facts.textures`.
 - Irradiance volumes (format 30) carry only f1, f2, f3, f4, f6 (= 16, the depth) and f8 (= 1); their `.texturemips` is w x h x d x 4 bytes per mip, unpaged.

@@ -486,6 +486,45 @@ fn cache_key(img: &Image, fmt: Fmt, srgb: bool) -> u64 {
     h
 }
 
+/// The size a `w` x `h` image is written at in `fmt`: block-compressed
+/// textures are whole 4x4 blocks, as all 23,700 stock ones are. Direct3D 12
+/// takes other sizes only from Windows build 20348 (OPTIONS8,
+/// UnalignedBlockTexturesSupported): on Windows 10 the car crashed EVO with
+/// "CreateReservedResource failed with error code: 0x80070057" (OverTake,
+/// 12 Dec 2026, build 19045).
+fn block_dims(w: u32, h: u32, fmt: Fmt) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
+    if fmt.block() { (w.div_ceil(4) * 4, h.div_ceil(4) * 4) } else { (w, h) }
+}
+
+/// `img` stretched to `block_dims`, so every UV keeps its place.
+fn whole_blocks(img: &Image, fmt: Fmt) -> std::borrow::Cow<'_, Image> {
+    let (w, h) = block_dims(img.w, img.h, fmt);
+    if (w, h) == (img.w, img.h) || img.px.is_empty() {
+        return std::borrow::Cow::Borrowed(img);
+    }
+    // source texel, the next one and the share of it, per written texel
+    let axis = |n: u32, src: u32| -> Vec<(usize, usize, f32)> {
+        (0..n).map(|i| {
+            let s = ((i as f32 + 0.5) * src as f32 / n as f32 - 0.5).clamp(0.0, (src - 1) as f32);
+            (s as usize, (s as usize + 1).min(src as usize - 1), s.fract())
+        }).collect()
+    };
+    let (xs, ys) = (axis(w, img.w), axis(h, img.h));
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for &(y0, y1, fy) in &ys {
+        for &(x0, x1, fx) in &xs {
+            for c in 0..4 {
+                let at = |x: usize, y: usize| img.px[(y * img.w as usize + x) * 4 + c] as f32;
+                let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                let low = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                px.push((top * (1.0 - fy) + low * fy + 0.5) as u8);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(Image { w, h, px })
+}
+
 /// The identity of an encoded texture: equal keys give byte-identical mips
 /// (the converter's de-dupe key for its own textures).
 pub fn pixel_key(img: &Image, fmt: Fmt, srgb: bool) -> u64 {
@@ -497,7 +536,7 @@ pub fn pixel_key(img: &Image, fmt: Fmt, srgb: bool) -> u64 {
 /// for block formats and UI art, one level otherwise).
 pub fn paged_bytes(w: u32, h: u32, fmt: Fmt) -> usize {
     let (tw, th) = fmt.tile();
-    let (mut w, mut h) = (w.max(1), h.max(1));
+    let (mut w, mut h) = block_dims(w, h, fmt);
     let mut pages = 0usize;
     loop {
         pages += (w.div_ceil(tw).max(1) * h.div_ceil(th).max(1)) as usize;
@@ -566,6 +605,7 @@ fn paged_cached(img: &Image, fmt: Fmt, srgb: bool, key: u64) -> Paged {
 
 /// Full chain: mips down to 1x1, encode, tile into pages, header.
 pub fn encode(img: &Image, fmt: Fmt, srgb: bool, source_name: &str) -> Encoded {
+    let img = &*whole_blocks(img, fmt);
     let p = paged_cached(img, fmt, srgb, cache_key(img, fmt, srgb));
     Encoded { header: header(img, fmt, source_name, &p), mips: p.out }
 }
@@ -576,6 +616,8 @@ pub fn encode(img: &Image, fmt: Fmt, srgb: bool, source_name: &str) -> Encoded {
 /// rayon pool and a worker could wait on itself (a car hung for 2 h).
 pub fn encode_batch(items: &[(&Image, Fmt, bool, &str)]) -> Vec<Encoded> {
     use rayon::prelude::*;
+    let whole: Vec<_> = items.par_iter().map(|(img, fmt, _, _)| whole_blocks(img, *fmt)).collect();
+    let items: Vec<(&Image, Fmt, bool, &str)> = items.iter().zip(&whole).map(|(i, w)| (&**w, i.1, i.2, i.3)).collect();
     let keys: Vec<u64> = items.par_iter().map(|(img, fmt, srgb, _)| cache_key(img, *fmt, *srgb)).collect();
     let mut first: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     for (i, k) in keys.iter().enumerate() {
@@ -712,11 +754,29 @@ mod tests {
         for (w, h) in [(300, 200), (512, 512), (1, 1), (257, 1030)] {
             let img = Image { w, h, px: vec![90; (w * h * 4) as usize] };
             for fmt in [Fmt::Bc7, Fmt::Bc6h, Fmt::Bc1D, Fmt::Bc4, Fmt::Rgba8, Fmt::Ui] {
-                assert_eq!(paged(&img, fmt, true).out.len(), paged_bytes(w, h, fmt), "{w}x{h} {fmt:?}");
+                assert_eq!(encode(&img, fmt, true, "t.png").mips.len(), paged_bytes(w, h, fmt), "{w}x{h} {fmt:?}");
             }
         }
         assert_eq!(resized_dims(4096, 2048, 1024), (1024, 512));
         assert_eq!(resized_dims(300, 200, 4096), (300, 200));
+    }
+
+    #[test]
+    fn compressed_textures_are_whole_blocks() {
+        // the RSS Mercer's 2048 x 1138 decals: refused on Windows 10
+        assert_eq!(block_dims(2048, 1138, Fmt::Bc7), (2048, 1140));
+        assert_eq!(block_dims(1, 1, Fmt::Bc1), (4, 4));
+        assert_eq!(block_dims(186, 641, Fmt::Ui), (186, 641));
+        // a left-to-right ramp stays one, end to end
+        let img = Image { w: 6, h: 5, px: (0..30u32).flat_map(|i| [(i % 6 * 50) as u8, 7, 9, 255]).collect() };
+        let w = whole_blocks(&img, Fmt::Bc7);
+        assert_eq!((w.w, w.h), (8, 8));
+        assert_eq!((w.px[0], w.px[7 * 4], w.px[1], w.px[3]), (0, 250, 7, 255));
+        assert!(w.px.chunks(4).take(8).map(|p| p[0]).is_sorted());
+        for e in [encode(&img, Fmt::Bc7, true, "t"), encode_batch(&[(&img, Fmt::Bc7, true, "t")]).remove(0)] {
+            let h = Msg::parse(&e.header).unwrap();
+            assert_eq!((h.varint(1), h.varint(2)), (Some(8), Some(8)));
+        }
     }
 
     #[test]

@@ -103,6 +103,11 @@ impl Game {
     }
 }
 
+/// `.texture` f4 values that are block compressed (BC1, BC4, BC6H, BC7).
+/// Of 23,700 stock textures in these formats, none has a side that is not a
+/// multiple of 4 (`examples/texsizes.rs`).
+const BLOCK_FORMATS: [u64; 6] = [12, 13, 26, 27, 33, 34];
+
 const EXTS: [&str; 14] = [".texture", ".material", ".mesh", ".scene", ".track", ".animation", ".bank", ".curve", ".carparticleemitterdata_emitterspack", ".particleemitter", ".html", ".track_layout", ".driverfinalstate", ".preset"];
 
 fn looks_like_path(b: &[u8]) -> Option<String> {
@@ -365,6 +370,10 @@ fn check_texture(name: &str, header: &[u8], mips: Option<usize>, r: &mut Report)
     let (w, hh) = (h.varint(1).unwrap_or(0), h.varint(2).unwrap_or(0));
     if w == 0 || hh == 0 {
         r.err(format!("{name}: texture without size"));
+    }
+    // block-compressed formats (texture.rs `Fmt`): whole 4x4 blocks only
+    if BLOCK_FORMATS.contains(&h.varint(4).unwrap_or(0)) && (w % 4 != 0 || hh % 4 != 0) {
+        r.err(format!("{name}: {w}x{hh} is not a multiple of 4 - Windows 10 refuses it (EVO crashes loading it)"));
     }
     let pages: u64 = h.sub(12).and_then(|pt| pt.bytes(5).map(varints)).map(|v| v.iter().sum()).unwrap_or(0);
     match mips {
