@@ -822,6 +822,10 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], f
             }
         }
         fix_uvs(&name, &mut geo);
+        // the sun haze, dirt and rain lie on the windscreen by its UVs
+        if s.kind == Kind::Glass && s.name == "INT_WINDSHIELD" {
+            crate::car::panes::windscreen_uvs(&mut geo);
+        }
         let mat_path = if matches!(s.kind, Kind::Mirror | Kind::GaugeGlass) {
             let stock = format!("content\\cars\\common_assets\\materials\\{name}.material");
             if game.map(|g| g.has(&stock)).unwrap_or(false) {

@@ -102,6 +102,40 @@ fn points(s: &Ini, sec: &str, keys: &[(&str, u32)]) -> Option<Msg> {
     Some(m)
 }
 
+/// A typical double wishbone, front and rear: each point's median over the
+/// 146 / 145 axles of the AC1 library whose data is open (29 Dec 2026), AC1
+/// axes (x inboard, y up, z forward, from the wheel centre).
+const TYPICAL: [[[f64; 3]; 8]; 2] = [
+    [[0.380, 0.140, 0.090], [0.380, 0.121, -0.125], [0.430, -0.125, 0.275], [0.433, -0.122, -0.040], [0.139, 0.156, -0.019], [0.070, -0.122, 0.019], [0.430, -0.090, -0.041], [0.087, -0.120, -0.073]],
+    [[0.270, 0.073, 0.148], [0.385, 0.085, -0.060], [0.262, -0.130, 0.290], [0.420, -0.130, 0.025], [0.075, 0.110, -0.005], [0.090, -0.128, 0.005], [0.517, -0.048, -0.130], [0.128, -0.040, -0.133]],
+];
+
+/// An axle AC1's own readings do not give whole: a CSP-only TYPE keeps its
+/// points in files of its own, or a mod leaves some out. Without any
+/// geometry EVO stops as the car loads ("Cannot create suspension type: 0
+/// for wheel:0": the Spec Racer Ford Gen 2, 16 Dec 2026). Up to two missing
+/// points are filled from `TYPICAL`, more take the whole typical axle (a few
+/// own points with strange neighbours make a worse one). Returns the
+/// message, its field in SuspensionGeometryData, and what was done.
+fn stand_in(s: &Ini, sec: &str, kind: &str) -> (u32, Msg, String) {
+    if kind != "STRUT" {
+        if let Some(p) = points(s, sec, &STRUT) {
+            return (3, p, format!("{kind} read by its strut points"));
+        }
+    } else if let Some(p) = points(s, sec, &DWB) {
+        return (2, p, "STRUT read by its double-wishbone points".into());
+    }
+    let typical = &TYPICAL[if sec == "FRONT" { 0 } else { 1 }];
+    let lacks: Vec<&str> = DWB.iter().filter(|(k, _)| ac1_v3(s, sec, k).is_none()).map(|(k, _)| *k).collect();
+    let whole = lacks.len() > 2;
+    let mut m = Msg::default();
+    for (j, (k, n)) in DWB.iter().enumerate() {
+        m.set(*n, pbx::v3(if whole { typical[j] } else { ac1_v3(s, sec, k).unwrap_or(typical[j]) }));
+    }
+    let done = if whole { format!("{kind} does not say where its arms sit: a typical double wishbone stands in") } else { format!("{kind} lacks {}: typical points stand in", lacks.join(", ")) };
+    (2, m, done)
+}
+
 /// The geometry message of one axle; the kind name for notes.
 fn geometry(c: &mut Ctx, s: &Ini, sec: &str) -> Msg {
     let kind = s.get(sec, "TYPE").unwrap_or("DWB").trim().to_uppercase();
@@ -113,10 +147,15 @@ fn geometry(c: &mut Ctx, s: &Ini, sec: &str) -> Msg {
     f(&mut basic, 5, s.num(sec, "STATIC_CAMBER").unwrap_or(0.0));
     f(&mut basic, 6, s.num(sec, "RIM_OFFSET").unwrap_or(0.0));
     g.set(1, Val::Msg(basic));
+    let stand = |c: &mut Ctx, g: &mut Msg| {
+        let (n, p, done) = stand_in(s, sec, &kind);
+        g.set(n, Val::Msg(p));
+        c.note(format!("physics: [{sec}] suspension {done}"));
+    };
     match kind.as_str() {
         "STRUT" => match points(s, sec, &STRUT) {
             Some(p) => g.set(3, Val::Msg(p)),
-            None => c.note(format!("physics: [{sec}] STRUT without all its points")),
+            None => stand(c, &mut g),
         },
         "AXLE" => {
             let mut a = Msg::default();
@@ -152,7 +191,7 @@ fn geometry(c: &mut Ctx, s: &Ini, sec: &str) -> Msg {
                 c.note(format!("physics: [{sec}] ML joints incomplete; its double-wishbone points are used"));
                 g.set(2, Val::Msg(p));
             } else {
-                c.note(format!("physics: [{sec}] ML joints incomplete"));
+                stand(c, &mut g);
             }
         }
         _ => match points(s, sec, &DWB) {
@@ -180,7 +219,7 @@ fn geometry(c: &mut Ctx, s: &Ini, sec: &str) -> Msg {
                 }
                 g.set(2, Val::Msg(p))
             }
-            None => c.note(format!("physics: [{sec}] {kind} without all its points")),
+            None => stand(c, &mut g),
         },
     }
     g
@@ -660,7 +699,26 @@ fn roll_balance(spring: [f64; 2], arb: [f64; 2], track: [f64; 2], cg_front: f64)
 
 #[cfg(test)]
 mod tests {
-    use super::{ac1_rod, bump_stop_rate, critical, heave_coilover, raise_damping, roll_balance, roll_share, sag, tilt_for_ac1_antisquat};
+    use super::{ac1_rod, bump_stop_rate, critical, heave_coilover, raise_damping, roll_balance, roll_share, sag, stand_in, tilt_for_ac1_antisquat};
+
+    #[test]
+    fn an_axle_without_its_points_gets_a_typical_one() {
+        use crate::ac1::ini::parse;
+        // a CSP-only type whose points are in files of its own
+        let s = parse("[FRONT]\nTYPE=COSMIC\nBASEY=-0.1\n");
+        let (n, m, said) = stand_in(&s, "FRONT", "COSMIC");
+        assert_eq!((n, m.fields.len()), (2, 8));
+        assert!(said.contains("typical double wishbone"), "{said}");
+        let x = |m: &crate::io::pb::Msg, f: u32| m.sub(f).unwrap().f32(1).unwrap();
+        // two of eight missing: the mod's own points stay
+        let own = "[REAR]\nWBCAR_TOP_FRONT=0.3,0.1,0.2\nWBCAR_TOP_REAR=0.3,0.1,-0.2\nWBCAR_BOTTOM_FRONT=0.31,-0.1,0.2\nWBCAR_BOTTOM_REAR=0.3,-0.1,-0.2\nWBTYRE_TOP=0.1,0.1,0\nWBTYRE_BOTTOM=0.1,-0.1,0\n";
+        let (n, m, said) = stand_in(&parse(own), "REAR", "DWB");
+        assert!(n == 2 && said.contains("WBCAR_STEER, WBTYRE_STEER"), "{said}");
+        assert!((x(&m, 3) - 0.31).abs() < 1e-6 && (x(&m, 7) - 0.517).abs() < 1e-6);
+        // strut points under a type we do not know: a strut
+        let strut = "[FRONT]\nSTRUT_CAR=0.1,0.4,0\nSTRUT_TYRE=0.05,-0.1,0\nWBCAR_BOTTOM_FRONT=0.4,-0.1,0.2\nWBCAR_BOTTOM_REAR=0.4,-0.1,-0.1\nWBTYRE_BOTTOM=0.07,-0.1,0\nWBCAR_STEER=0.4,-0.1,-0.1\nWBTYRE_STEER=0.1,-0.1,-0.1\n";
+        assert_eq!(stand_in(&parse(strut), "FRONT", "STRUT2").0, 3);
+    }
 
     #[test]
     fn bump_stop_rate_reads_csp_zero_as_unset() {

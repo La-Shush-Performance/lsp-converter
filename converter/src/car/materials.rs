@@ -142,6 +142,11 @@ pub struct Hints {
     /// lower-case material names taken as the paint when no material is
     /// car paint by the usual rule (see paint_fallback)
     pub paint: HashSet<String>,
+    /// lower-case exterior material names see-through by their texture
+    /// (`panes::find`): true = window glass, false = a tinted lens
+    pub tinted: HashMap<String, bool>,
+    /// lower-case cockpit node names the size of a window (`panes::find`)
+    pub panes: HashSet<String>,
 }
 
 fn re(p: &str) -> regex::Regex {
@@ -368,14 +373,19 @@ pub fn kind_of(m: &Material, node: &str, under_wheel: bool, blur: bool, cockpit:
     if cockpit && h.leds.contains(&node_l) {
         return Kind::Led;
     }
-    let glassy = sh.contains("windscreen") || sh.contains("glass")
-        || (m.blend_mode == 1 && (sh.contains("reflection") || sh.contains("perpixel")) && re(r"(glass|window|windscreen|windshield|vetro|cristal|screen)").is_match(&both));
+    let tinted = if cockpit { None } else { h.tinted.get(&name).copied() };
+    let pane = cockpit && h.panes.contains(&node_l);
+    let glassy = sh.contains("windscreen") || sh.contains("glass") || tinted.is_some() || pane
+        || (m.blend_mode == 1 && (sh.contains("reflection") || sh.contains("perpixel")) && re(r"(glas|window|windscreen|windsh\w*ld|vetr[oi]|cristal|screen|plexi|lexan|finestr|scheibe|vitre)").is_match(&both));
     if glassy && !sh.contains("broken") {
         let gauge = re(r"(dash|gauge|instrument|cluster|speedo|tacho|clock|meter|dial)").is_match(&both);
-        let window = !gauge && (re(r"(window|windshield|windscreen|screen|vetro|cristal|scheibe|vitre|finestr)").is_match(&both) || sh.contains("windscreen"));
+        let window = !gauge && (re(r"(window|windsh\w*ld|windscreen|screen|vetr[oi]|cristal|scheibe|vitre|finestr|plexi|lexan)").is_match(&both) || sh.contains("windscreen") || pane || tinted == Some(true));
         // cockpit glass that is not a window: the instrument glass (stock INT_GLASS)
         if cockpit && !window {
             return Kind::GaugeGlass;
+        }
+        if tinted == Some(false) && !window {
+            return Kind::LampGlass;
         }
         // a clear lens over a lamp (stock EXT_LIGHTS_GLASS*), not a window
         if !cockpit && !window && re(r"(light|lamp|lght|indicator|blinker|brake|head|tail|fog|reverse|lens|signal|turn|beam|fanal|faro|luce|feu|clign|bulb|reflector)").is_match(&both) {
@@ -2032,6 +2042,30 @@ mod tests {
 
     fn mat(name: &str, shader: &str) -> Material {
         Material { name: name.into(), shader: shader.into(), blend_mode: 0, alpha_tested: false, depth_mode: 0, props: vec![], textures: vec![] }
+    }
+
+    #[test]
+    fn glass_is_told_by_its_look_when_the_name_does_not_say() {
+        let mut h = Hints::default();
+        // "Material #445" on DoorsWinds (wdts_nissan_skyline_hr34): a name that says nothing
+        let door = mat("Material #445", "ksPerPixelReflection");
+        assert_eq!(kind_of(&door, "DoorsWinds", false, false, false, &h), Kind::Generic);
+        h.tinted.insert("material #445".into(), true);
+        assert_eq!(kind_of(&door, "DoorsWinds", false, false, false, &h), Kind::Glass);
+        // the same material inside is not decided by the outside
+        assert_eq!(kind_of(&door, "DoorsWinds", false, false, true, &h), Kind::Generic);
+        h.tinted.insert("redgl".into(), false);
+        assert_eq!(kind_of(&mat("redgl", "ksPerPixelReflection"), "sm_57r", false, false, false, &h), Kind::LampGlass);
+        // cockpit glass: a window by its size, instrument glass otherwise
+        let int = mat("INT_glass", "ksPerPixelReflection_glass");
+        assert_eq!(kind_of(&int, "door_inner", false, false, true, &h), Kind::GaugeGlass);
+        h.panes.insert("door_inner".into());
+        assert_eq!(kind_of(&int, "door_inner", false, false, true, &h), Kind::Glass);
+        // words: a misspelt windscreen, Italian windows
+        let blended = |n: &str| Material { blend_mode: 1, ..mat(n, "ksPerPixelReflection") };
+        for n in ["EXT_WINDSHEILD", "vetri_laterali", "lexan"] {
+            assert_eq!(kind_of(&blended(n), "x", false, false, false, &h), Kind::Glass, "{n}");
+        }
     }
 
     #[test]

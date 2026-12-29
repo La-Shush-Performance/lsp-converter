@@ -33,6 +33,10 @@ const TOP: [(u32, &str, bool); 13] = [
 /// SuspensionsData (CarData f2) path fields, all required.
 const SUSPENSION: [(u32, &str); 4] = [(20, "front coilover"), (21, "rear coilover"), (22, "front suspension"), (23, "rear suspension")];
 
+/// SuspensionGeometryData's kinds: double wishbone, strut, axle, multi-link,
+/// and the three newer ones (field 1 holds only the hub's numbers).
+const GEOMETRY: [u32; 7] = [2, 3, 4, 5, 7, 8, 9];
+
 /// EngineData curves: (field, what, required). The throttle response curve is
 /// optional: ks_bmw_m8_competition, ks_mazda_rx7_fd and ks_toyota_supra_mkiv
 /// have none.
@@ -91,6 +95,15 @@ pub fn check(cardata: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, has: &dyn Fn
     let sp = cd.sub(2).unwrap_or_default();
     for (num, what) in SUSPENSION {
         path(what, sp.str(num), true, &mut errs);
+    }
+    // an axle without a geometry type
+    for (num, file, what) in [(40u32, 22u32, "front"), (41, 23, "rear")] {
+        let own = sp.str(file).and_then(|p| read(&p)).and_then(|b| Msg::parse(&b).ok());
+        for g in [sp.sub(num), own].into_iter().flatten().filter(|g| !g.fields.is_empty()) {
+            if !g.fields.iter().any(|f| GEOMETRY.contains(&f.num)) {
+                errs.push(format!("physics: the {what} suspension has no geometry - EVO stops with \"Cannot create suspension type: 0\" as the car loads"));
+            }
+        }
     }
     // the engine: its own file when CarData names one, else the inline copy
     let engine = named.get(&20).and_then(|p| read(p)).and_then(|b| Msg::parse(&b).ok()).or_else(|| cd.sub(4)).unwrap_or_default();
@@ -191,5 +204,32 @@ mod tests {
         // named but not in the package or the game
         let e = run(&car(Some("absent.curve")));
         assert!(e.len() == 1 && e[0].contains("is missing"), "{e:?}");
+    }
+
+    #[test]
+    fn an_axle_without_a_geometry_type_is_an_error() {
+        // the Spec Racer Ford Gen 2 (OverTake, 16 Dec 2026): only the hub's numbers
+        let with = |types: [Option<u32>; 2]| {
+            let mut files = car(Some("front_cd.curve"));
+            let p = "content\\cars\\ks_x\\data\\cardata.car";
+            let mut cd = Msg::parse(&files[p]).unwrap();
+            let mut sp = cd.sub(2).unwrap();
+            for (num, t) in [40u32, 41].into_iter().zip(types) {
+                let mut g = Msg::default();
+                let mut basic = Msg::default();
+                basic.set_str(3, "hub");
+                g.set(1, Val::Msg(basic.clone()));
+                if let Some(t) = t {
+                    g.set(t, Val::Msg(basic));
+                }
+                sp.set(num, Val::Msg(g));
+            }
+            cd.set(2, Val::Msg(sp));
+            files.insert(p.into(), cd.encode());
+            run(&files)
+        };
+        assert!(with([Some(2), Some(9)]).is_empty());
+        let e = with([None, Some(3)]);
+        assert!(e.len() == 1 && e[0].contains("front suspension has no geometry"), "{e:?}");
     }
 }

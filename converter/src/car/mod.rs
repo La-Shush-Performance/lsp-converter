@@ -27,6 +27,7 @@ pub mod leds;
 pub mod lights;
 pub mod materials;
 pub mod needles;
+pub mod panes;
 pub mod parts;
 pub mod physics;
 pub mod skins;
@@ -464,6 +465,7 @@ pub fn convert(o: &Opts) -> Result<Report> {
     {
         let skin_dirs: Vec<std::path::PathBuf> = car.skins.iter().map(|s| car.skin_dir(s)).collect();
         let unseen = materials::invisible(&materials::Tex::new(&k, &id), &k.materials, &skin_dirs);
+        notes.extend(panes::find(&k, &insts, &frame, &materials::Tex::new(&k, &id), skin_dirs.first().map(|p| p.as_path()), &mut hints));
         let mat_of = |i: &geometry::Inst| k.materials.get(i.material).map(|m| m.name.to_lowercase()).unwrap_or_default();
         let mut gone: Vec<String> = insts.iter().map(|i| i.node.to_lowercase())
             .filter(|n| insts.iter().filter(|i| i.node.eq_ignore_ascii_case(n)).all(|i| unseen.contains(&mat_of(i)))).collect();
