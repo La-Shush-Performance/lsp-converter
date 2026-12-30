@@ -31,7 +31,8 @@ const WINDOW_M2: f64 = 0.15;
 const COLOURLESS: f64 = 0.12;
 
 /// What a mesh's surface shows: world area, mean alpha, its spread, chroma,
-/// and how much light it gives when lit by its own picture.
+/// and how much light it gives when lit by its own picture (all of it, and
+/// at its brightest point).
 #[derive(Default)]
 pub struct Look {
     area: f64,
@@ -39,6 +40,7 @@ pub struct Look {
     alpha_sq: f64,
     rgb: [f64; 3],
     glow: f64,
+    peak: f64,
 }
 
 impl Look {
@@ -47,6 +49,7 @@ impl Look {
         self.alpha += o.alpha;
         self.alpha_sq += o.alpha_sq;
         self.glow += o.glow;
+        self.peak = self.peak.max(o.peak);
         for c in 0..3 {
             self.rgb[c] += o.rgb[c];
         }
@@ -76,6 +79,17 @@ fn linear(v: f64) -> f64 {
 /// Area-weighted look of a mesh: each triangle sampled on a grid as fine as
 /// its share of the picture (a dial or a window is often two triangles).
 pub fn look(i: &Inst, img: &crate::io::texture::Image) -> Look {
+    sampled(i, img, 12.0, 24.0)
+}
+
+/// The linear brightness of the picture at its brightest point on a mesh:
+/// every texel or two, or a lamp's of 32 texels is missed (the Volvo FH's).
+pub fn peak(i: &Inst, img: &crate::io::texture::Image) -> f64 {
+    sampled(i, img, 1.5, 96.0).peak
+}
+
+/// `look`, a sample each `step` texels, at most `most` a triangle's side.
+fn sampled(i: &Inst, img: &crate::io::texture::Image, step: f64, most: f64) -> Look {
     let mut l = Look::default();
     if img.w == 0 || img.h == 0 {
         return l;
@@ -90,7 +104,7 @@ pub fn look(i: &Inst, img: &crate::io::texture::Image) -> Look {
             continue;
         }
         let texels = ((q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1])).abs() * 0.5 * img.w as f64 * img.h as f64;
-        let n = (texels.sqrt() / 12.0).ceil().clamp(1.0, 24.0) as usize;
+        let n = (texels.sqrt() / step).ceil().clamp(1.0, most) as usize;
         // n x n equal pieces of the triangle, each at its centre
         let ar = ar / (n * n) as f64;
         for r in 0..n {
@@ -109,7 +123,9 @@ pub fn look(i: &Inst, img: &crate::io::texture::Image) -> Look {
                 for k in 0..3 {
                     l.rgb[k] += ar * px(k);
                 }
-                l.glow += ar * linear(px(0).max(px(1)).max(px(2))) * px(3);
+                let light = linear(px(0).max(px(1)).max(px(2))) * px(3);
+                l.glow += ar * light;
+                l.peak = l.peak.max(light);
             }
         }
     }

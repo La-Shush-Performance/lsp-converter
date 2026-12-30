@@ -503,6 +503,52 @@ pub fn glow_map(files: &mut Files, m: &Msg) -> Option<(String, crate::io::textur
     Some((path, img))
 }
 
+/// The light map of a lamp of the dash, a shift light: its picture brought to
+/// full light at its brightest point on `parts`, as every stock light's is
+/// (`common_assets` led_1, led_3). AC1 multiplies the picture by a glow of up
+/// to 777 and its alpha, so a mod may draw one as a faint grey spot.
+pub fn lamp_map(files: &mut Files, m: &Msg, parts: &[&Inst]) -> Option<String> {
+    let picture = get_slot(m, "Base_BaseColorMap").filter(|p| !p.is_empty())?;
+    let img = drawn(written_picture(files, &picture, 2048)?, m);
+    let peak = parts.iter().map(|i| crate::car::panes::peak(i, &img)).fold(0.0, f64::max);
+    lamp_picture(files, &picture, &img, (peak * 1000.0).round() as u32)
+}
+
+/// `img` as the material `m` draws it: one that is not cut out by it does
+/// not look at its alpha.
+fn drawn(mut img: crate::io::texture::Image, m: &Msg) -> crate::io::texture::Image {
+    if !get_prop(m, "Base_HasOpacityMap", 1).is_some_and(|v| v[0] > 0.5) {
+        img.px.chunks_exact_mut(4).for_each(|c| c[3] = 255);
+    }
+    img
+}
+
+/// `img` with `peak` thousandths of full light made full, written beside
+/// `picture` once. None for one with next to no light in it.
+fn lamp_picture(files: &mut Files, picture: &str, img: &crate::io::texture::Image, peak: u32) -> Option<String> {
+    if peak < 5 {
+        return None;
+    }
+    let path = format!("{}_lamp{peak}.texture", picture.strip_suffix(".texture").unwrap_or(picture));
+    if files.get(&path).is_none() {
+        let e = crate::io::texture::encode(&materials::glow_image(&full_light(img, peak as f32 / 1000.0), None), crate::io::texture::Fmt::Bc7, true, "glow.png");
+        files.put(&path, e.header);
+        files.put(&format!("{path}mips"), e.mips);
+    }
+    Some(path)
+}
+
+/// `img` times its alpha, its colours kept, so that light `peak` becomes 1.
+fn full_light(img: &crate::io::texture::Image, peak: f32) -> crate::io::texture::Image {
+    let px = img.px.chunks_exact(4).flat_map(|c| {
+        let v = [0, 1, 2].map(|k| materials::srgb_lin(c[k] as f32 / 255.0) * c[3] as f32 / 255.0 / peak);
+        let over = v[0].max(v[1]).max(v[2]).max(1.0);
+        let o = v.map(|x| (materials::lin_srgb(x / over) * 255.0 + 0.5) as u8);
+        [o[0], o[1], o[2], 255]
+    }).collect();
+    crate::io::texture::Image { w: img.w, h: img.h, px }
+}
+
 /// A livery's own material `m` for a section whose first skin's material
 /// `lit` is a lamp, an LED or a lit dash part by now: lit the same way, by the
 /// livery's picture. The livery materials are built after the lamps and never
@@ -523,9 +569,12 @@ pub fn lit_as(files: &mut Files, lit: &Msg, kind: Kind, m: &mut Msg) {
             let cut = get_prop(m, "Base_HasOpacityMap", 1).is_some_and(|v| v[0] > 0.5);
             let light = glow_map(files, m);
             if let (Some(p), Some((g, _))) = (picture, light) {
+                // a lamp's: the livery's picture brought up as much
+                let peak = get_slot(lit, "Base_EmissiveMap").and_then(|e| e.strip_suffix(".texture")?.rsplit_once("_lamp")?.1.parse().ok());
+                let lamp = peak.and_then(|k| lamp_picture(files, &p, &drawn(written_picture(files, &p, 2048)?, m), k));
                 *m = lit.clone();
                 set_slot(m, "Base_BaseColorMap", if cut { &g } else { &p });
-                set_slot(m, "Base_EmissiveMap", &g);
+                set_slot(m, "Base_EmissiveMap", lamp.as_deref().unwrap_or(&g));
             }
         }
         Kind::Glass | Kind::GaugeGlass | Kind::Mirror | Kind::Emissive => {}
@@ -885,6 +934,23 @@ fn lighting_system(tmpl: &Msg, lp: &LampPlan, popups: bool) -> Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_faint_lamp_is_brought_to_full_light() {
+        let img = |px: &[[u8; 4]]| crate::io::texture::Image { w: px.len() as u32, h: 1, px: px.concat() };
+        // the Mercer's: a grey spot at alpha 107, fading out
+        let soft = img(&[[128, 128, 128, 107], [128, 128, 128, 20], [0, 0, 0, 0]]);
+        let o = full_light(&soft, materials::srgb_lin(128.0 / 255.0) * 107.0 / 255.0);
+        assert!(o.px[0] >= 254 && o.px[4] > 90 && o.px[4] < 140 && o.px[8] == 0);
+        // brighter than the peak: full, in its own colour
+        let c = full_light(&img(&[[200, 100, 0, 255]]), 0.1);
+        assert!(c.px[0] >= 254 && c.px[1] < 140 && c.px[2] == 0);
+        // the alpha of a part drawn solid is not looked at
+        let mut m = Msg::default();
+        assert_eq!(drawn(soft.clone(), &m).px[3], 255);
+        set_prop(&mut m, "Base_HasOpacityMap", &[1.0]);
+        assert_eq!(drawn(soft, &m).px[3], 107);
+    }
 
 
     #[test]

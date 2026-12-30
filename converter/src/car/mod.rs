@@ -512,7 +512,7 @@ pub fn convert(o: &Opts) -> Result<Report> {
     // car functions that shape the body's sections (read before the body
     // overwrites the donor's materials)
     let lamp_plan = lights::prepare(&car, &insts, &frame, &mut hints);
-    let led_plan = leds::prepare(&car, &insts, &files, &id, &mut hints);
+    let led_plan = leds::prepare(&car, &insts, &k.materials, &files, &id, &mut hints);
     notes.extend(leds::uncover(&mut insts, &k.materials, &led_plan));
     let disp_plan = display::prepare(&car, &frame, &files, &id);
     notes.extend(lamp_plan.notes.iter().cloned());

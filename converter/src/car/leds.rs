@@ -25,7 +25,7 @@
 //! is set past it, and a car without AC1 LEDs keeps none of the donor's
 //! rules (every group emptied).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 
@@ -53,7 +53,14 @@ pub struct Led {
     pub painted: bool,
     /// the colour is ours, not the mod's
     pub guess: bool,
+    /// its material glows like a lamp in AC1, whatever picture it wears
+    pub lamp: bool,
 }
+
+/// The AC1 glow (`ksEmissive`) from which a dash light is a lamp and not
+/// part of a screen: 75..777 on the shift lights of the cars that set one,
+/// 0..15 on the bars and icons of displays (`examples/ledglow.rs`).
+const LAMP: f32 = 20.0;
 
 /// The LedLights the game has.
 const MOST: usize = 26;
@@ -182,11 +189,14 @@ pub fn nodes(car: &Car) -> std::collections::HashSet<String> {
     wanted(car).into_iter().map(|w| w.node).collect()
 }
 
-pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut Hints) -> LedPlan {
+pub fn prepare(car: &Car, insts: &[Inst], mats: &[Material], files: &Files, id: &str, hints: &mut Hints) -> LedPlan {
     let mut p = LedPlan::default();
     p.limiter = car.ini("engine.ini").num("ENGINE_DATA", "LIMITER").unwrap_or(7000.0) as f32;
     p.template = files.get(&format!("content\\cars\\{id}\\materials\\INT_LED.material")).and_then(|b| Msg::parse(b).ok());
     let nodes: HashMap<String, bool> = insts.iter().map(|i| (i.node.to_lowercase(), i.cockpit)).collect();
+    let glow: HashMap<String, [f32; 3]> = insts.iter().filter_map(|i| {
+        Some((i.node.to_lowercase(), mats.get(i.material)?.prop("ksEmissive")?.v3))
+    }).filter(|(_, e)| e.iter().any(|v| *v >= LAMP)).collect();
     let mut want = wanted(car);
     let mut seen = std::collections::HashSet::new();
     want.retain(|w| match nodes.get(&w.node) {
@@ -209,11 +219,14 @@ pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut H
         hints.leds.insert(w.node.clone());
         hints.groups.insert(w.node.clone(), format!("led{index}"));
         let painted = w.series.is_some() || matches!(w.what, LedKind::Fuel(_));
-        let (colour, guess) = match w.colour {
-            Ok(c) => (c, false),
-            Err(c) => (c, true),
+        let own = glow.get(&w.node);
+        let (colour, guess) = match (w.colour, own) {
+            (Ok(c), _) => (c, false),
+            // the mod gives it in the light's material
+            (Err(_), Some(e)) => (fx::hue(*e), false),
+            (Err(c), None) => (c, true),
         };
-        p.leds.push(Led { index, node: w.node, what: w.what, colour, painted, guess });
+        p.leds.push(Led { index, node: w.node, what: w.what, colour, painted, guess, lamp: own.is_some() });
     }
     // one light, one rpm: halfway between its first and last segment's
     let mut rpms: BTreeMap<usize, (f32, f32)> = BTreeMap::new();
@@ -599,6 +612,16 @@ fn switchable(m: &mut Msg) {
     }
 }
 
+/// Cut an LED material loose from the stock one it is built on. A child
+/// (f20 its parent) has only what its f21 / f22 lists mark as its own ({name,
+/// 1}); all else, the mask and the pictures too, comes from the parent. Ours
+/// marked nothing, so the game ran every light on the stock `led_1` mask and
+/// drew its row of lenses: the RSS Mercer's bar went by the light of its
+/// 6600 rpm shift light, and those by the fuel light (in game, 30 Dec 2026).
+fn stand_alone(m: &mut Msg) {
+    m.fields.retain(|f| !matches!(f.num, 20..=22));
+}
+
 /// After the body: LED materials (VehicleLed, one uniform LedMask each),
 /// the LED system, the actor's LED batches.
 pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedPlan, written: &[(String, Kind, usize, bool, String)]) -> Result<Vec<String>> {
@@ -614,6 +637,7 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
             notes.push("leds: the donor has no INT_LED material - LEDs left generic".into());
             break;
         };
+        stand_alone(&mut m);
         // the AC1 diffuse is both the look and the emission
         let tex = get_slot(&generic, "Base_BaseColorMap");
         let light = crate::car::lights::glow_map(files, &generic);
@@ -643,15 +667,31 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
                     set_slot(&mut m, "Base_BaseColorMap", g);
                 }
                 // AC1 hides a bar or a warning while it is off: dark here,
-                // or its green to red paint would look lit by day
+                // or its green to red paint would look lit by day. The shader
+                // multiplies the two only with the switch on: off, the picture
+                // alone is shown (the RSS Mercer's "FUEL LEVEL LOW" readable
+                // with 50 litres on board, in game, 30 Dec 2026)
                 if led.painted {
                     set_prop(&mut m, "Base_Basecolor", &[0.05, 0.05, 0.05, 0.0]);
+                    set_prop(&mut m, "Modulation_BaseBaseColor", &[1.0]);
                 }
                 // on a digital display black, and no brighter than its dials
-                if led.painted && crate::car::lights::is_screen(&s.name, t) {
+                let screen = led.painted && crate::car::lights::is_screen(&s.name, t);
+                if screen {
                     set_prop(&mut m, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
+                }
+                if screen && !led.lamp {
                     let k = crate::car::lights::dial_strength(materials::SCREEN_LIGHT, look.glow() as f32).max(0.2);
                     set_prop(&mut m, "Base_EmissiveIntensity", &[k]);
+                } else if led.lamp {
+                    // as bright as a stock light, or the sun drowns it (the
+                    // RSS Mercer's shift lights, a soft grey spot of its
+                    // display's picture, in game by day, 30 Dec 2026). Not
+                    // the bar of a digital cluster (the BMW G20's, 15)
+                    let parts: Vec<&Inst> = s.parts.iter().map(|(ii, _)| &insts[*ii]).collect();
+                    if let Some(g) = crate::car::lights::lamp_map(files, &generic, &parts) {
+                        set_slot(&mut m, "Base_EmissiveMap", &g);
+                    }
                 }
                 set_prop(&mut m, "Base_HasBaseColorMap", &[1.0]);
                 set_prop(&mut m, "Base_HasEmissiveMap", &[1.0]);
@@ -746,7 +786,7 @@ mod tests {
 
     #[test]
     fn shift_lights_stay_below_the_limiter() {
-        let p = LedPlan { limiter: 7000.0, leds: vec![Led { index: 0, node: "a".into(), what: LedKind::Rpm(7500.0, Some((7200.0, 8.0))), colour: [1.0, 0.0, 0.0], painted: false, guess: false }], ..Default::default() };
+        let p = LedPlan { limiter: 7000.0, leds: vec![Led { index: 0, node: "a".into(), what: LedKind::Rpm(7500.0, Some((7200.0, 8.0))), colour: [1.0, 0.0, 0.0], painted: false, guess: false, lamp: false }], ..Default::default() };
         let m = led_system(&Msg::default(), &p);
         let r = m.sub(1).unwrap().subs(1)[0].f32(2).unwrap();
         assert!(r < 7000.0);
@@ -754,7 +794,7 @@ mod tests {
     }
 
     fn rev(index: usize, rpm: f32, blink: Option<(f32, f32)>) -> Led {
-        Led { index, node: format!("l{index}"), what: LedKind::Rpm(rpm, blink), colour: [1.0; 3], painted: true, guess: true }
+        Led { index, node: format!("l{index}"), what: LedKind::Rpm(rpm, blink), colour: [1.0; 3], painted: true, guess: true, lamp: false }
     }
 
     #[test]
@@ -790,8 +830,24 @@ mod tests {
         w.extend(vec![Some(3); 80]);
         let s = slots(&w);
         assert!(s.iter().all(|x| x.is_some_and(|x| x < MOST)));
-        let of = |r: std::ops::Range<usize>| s[r].iter().flatten().collect::<HashSet<_>>().len();
+        let of = |r: std::ops::Range<usize>| s[r].iter().flatten().collect::<std::collections::HashSet<_>>().len();
         assert_eq!((of(0..1), of(1..6), of(6..7), of(7..87), of(0..87)), (1, 5, 1, 19, 26));
+    }
+
+    #[test]
+    fn a_light_is_not_run_by_the_stock_mask() {
+        let mut m = Msg::default();
+        m.set_str(1, "VehicleLed");
+        set_slot(&mut m, "LedMask", "a.texture");
+        m.set_str(20, "content\\cars\\common_assets\\textures\\led\\led_1\\INT_LEDS_RACING_1.material");
+        for n in [21, 22] {
+            let mut own = Msg::default();
+            own.set_str(1, "LedMask");
+            own.set_varint(2, 0);
+            m.push(n, Val::Msg(own));
+        }
+        stand_alone(&mut m);
+        assert_eq!(m.fields.iter().map(|f| f.num).collect::<Vec<_>>(), [1, 5]);
     }
 
     #[test]

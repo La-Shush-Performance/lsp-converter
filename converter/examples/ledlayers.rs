@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
     let leds = args[1..].iter().enumerate().filter_map(|(index, a)| {
         let (node, v) = a.split_once('=')?;
         let what = v.parse().map(|r| LedKind::Rpm(r, None)).unwrap_or(LedKind::Fuel(0.0));
-        Some(Led { index, node: node.to_lowercase(), what, colour: [1.0; 3], painted: true, guess: true })
+        Some(Led { index, node: node.to_lowercase(), what, colour: [1.0; 3], painted: true, guess: true, lamp: false })
     }).collect();
     for n in leds::uncover(&mut insts, &k.materials, &LedPlan { leds, ..Default::default() }) {
         println!("{n}");
