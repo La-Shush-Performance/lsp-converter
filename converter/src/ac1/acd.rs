@@ -133,7 +133,7 @@ fn latin1(b: &[u8]) -> String {
 }
 
 /// The car's data files: lower-case file name -> latin-1 text. `data.acd`
-/// wins when present; otherwise every `data\*.ini|lut|rto`.
+/// wins when present; otherwise every `data\*.ini|lut|2dlut|rto`.
 pub fn read_car_data(car_dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let acd = car_dir.join("data.acd");
@@ -149,7 +149,7 @@ pub fn read_car_data(car_dir: &Path) -> Result<BTreeMap<String, String>> {
     for e in std::fs::read_dir(&dir).with_context(|| format!("{} has neither data.acd nor data\\", car_dir.display()))?.flatten() {
         let p = e.path();
         let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if p.is_file() && matches!(ext.as_str(), "ini" | "lut" | "rto") {
+        if p.is_file() && matches!(ext.as_str(), "ini" | "lut" | "2dlut" | "rto") {
             out.insert(e.file_name().to_string_lossy().to_lowercase(), latin1(&std::fs::read(&p)?));
         }
     }

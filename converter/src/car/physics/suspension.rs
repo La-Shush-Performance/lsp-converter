@@ -115,9 +115,10 @@ const TYPICAL: [[[f64; 3]; 8]; 2] = [
 /// geometry EVO stops as the car loads ("Cannot create suspension type: 0
 /// for wheel:0": the Spec Racer Ford Gen 2, 16 Dec 2026). Up to two missing
 /// points are filled from `TYPICAL`, more take the whole typical axle (a few
-/// own points with strange neighbours make a worse one). Returns the
-/// message, its field in SuspensionGeometryData, and what was done.
-fn stand_in(s: &Ini, sec: &str, kind: &str) -> (u32, Msg, String) {
+/// own points with strange neighbours make a worse one). `lever` puts typical
+/// steering points on the car's own side of the axle (`steer_lever`). Returns
+/// the message, its field in SuspensionGeometryData, and what was done.
+fn stand_in(s: &Ini, sec: &str, kind: &str, lever: Option<f64>) -> (u32, Msg, String) {
     if kind != "STRUT" {
         if let Some(p) = points(s, sec, &STRUT) {
             return (3, p, format!("{kind} read by its strut points"));
@@ -125,15 +126,33 @@ fn stand_in(s: &Ini, sec: &str, kind: &str) -> (u32, Msg, String) {
     } else if let Some(p) = points(s, sec, &DWB) {
         return (2, p, "STRUT read by its double-wishbone points".into());
     }
-    let typical = &TYPICAL[if sec == "FRONT" { 0 } else { 1 }];
+    let mut typical = TYPICAL[if sec == "FRONT" { 0 } else { 1 }];
     let lacks: Vec<&str> = DWB.iter().filter(|(k, _)| ac1_v3(s, sec, k).is_none()).map(|(k, _)| *k).collect();
     let whole = lacks.len() > 2;
+    if let Some(l) = lever.filter(|_| whole || (lacks.contains(&"WBCAR_STEER") && lacks.contains(&"WBTYRE_STEER"))) {
+        // DWB[6] / [7]: the steering rod's two ends, square to the axle
+        typical[6][2] = l;
+        typical[7][2] = l;
+    }
     let mut m = Msg::default();
     for (j, (k, n)) in DWB.iter().enumerate() {
         m.set(*n, pbx::v3(if whole { typical[j] } else { ac1_v3(s, sec, k).unwrap_or(typical[j]) }));
     }
     let done = if whole { format!("{kind} does not say where its arms sit: a typical double wishbone stands in") } else { format!("{kind} lacks {}: typical points stand in", lacks.join(", ")) };
     (2, m, done)
+}
+
+/// The steering arm (m, positive ahead of the axle) car.ini's steering is made
+/// for: AC1 moves the rack LINEAR_STEER_ROD_RATIO metres per degree at the road
+/// wheels, so the arm is that over a degree. Its side is the sign of the two
+/// ratios' product (chassis.rs, `evo_signs`). The Spec Racer Ford: 0.00217 ->
+/// 0.124 m ahead, its own joints 0.114 .. 0.121. On `TYPICAL`'s arm, behind the
+/// axle as the library's median is, its front wheels steered the wrong way.
+fn steer_lever(ci: &Ini) -> Option<f64> {
+    let rod = ci.num("CONTROLS", "LINEAR_STEER_ROD_RATIO").filter(|v| *v != 0.0)?;
+    let ratio = ci.num("CONTROLS", "STEER_RATIO").filter(|v| *v != 0.0).unwrap_or(14.0);
+    let l = (rod * ratio.signum()).to_degrees();
+    Some(l.abs().clamp(0.06, 0.20).copysign(l))
 }
 
 /// The geometry message of one axle; the kind name for notes.
@@ -147,8 +166,9 @@ fn geometry(c: &mut Ctx, s: &Ini, sec: &str) -> Msg {
     f(&mut basic, 5, s.num(sec, "STATIC_CAMBER").unwrap_or(0.0));
     f(&mut basic, 6, s.num(sec, "RIM_OFFSET").unwrap_or(0.0));
     g.set(1, Val::Msg(basic));
+    let lever = if sec == "FRONT" { steer_lever(c.ini("car.ini")) } else { None };
     let stand = |c: &mut Ctx, g: &mut Msg| {
-        let (n, p, done) = stand_in(s, sec, &kind);
+        let (n, p, done) = stand_in(s, sec, &kind, lever);
         g.set(n, Val::Msg(p));
         c.note(format!("physics: [{sec}] suspension {done}"));
     };
@@ -699,25 +719,32 @@ fn roll_balance(spring: [f64; 2], arb: [f64; 2], track: [f64; 2], cg_front: f64)
 
 #[cfg(test)]
 mod tests {
-    use super::{ac1_rod, bump_stop_rate, critical, heave_coilover, raise_damping, roll_balance, roll_share, sag, stand_in, tilt_for_ac1_antisquat};
+    use super::{ac1_rod, bump_stop_rate, critical, heave_coilover, raise_damping, roll_balance, roll_share, sag, stand_in, steer_lever, tilt_for_ac1_antisquat};
 
     #[test]
     fn an_axle_without_its_points_gets_a_typical_one() {
         use crate::ac1::ini::parse;
         // a CSP-only type whose points are in files of its own
         let s = parse("[FRONT]\nTYPE=COSMIC\nBASEY=-0.1\n");
-        let (n, m, said) = stand_in(&s, "FRONT", "COSMIC");
+        let (n, m, said) = stand_in(&s, "FRONT", "COSMIC", None);
         assert_eq!((n, m.fields.len()), (2, 8));
         assert!(said.contains("typical double wishbone"), "{said}");
         let x = |m: &crate::io::pb::Msg, f: u32| m.sub(f).unwrap().f32(1).unwrap();
+        // the steering arm on the side the car's steering is made for
+        let car = parse("[CONTROLS]\nSTEER_RATIO=14.8\nLINEAR_STEER_ROD_RATIO=0.002170\n");
+        let ahead = steer_lever(&car).unwrap();
+        assert!((ahead - 0.1243).abs() < 1e-3, "{ahead}");
+        assert!(steer_lever(&parse("[CONTROLS]\nSTEER_RATIO=-14.8\nLINEAR_STEER_ROD_RATIO=0.002170\n")).unwrap() < 0.0);
+        let (_, m2, _) = stand_in(&s, "FRONT", "COSMIC", Some(ahead));
+        assert!((m2.sub(8).unwrap().f32(3).unwrap() as f64 - ahead).abs() < 1e-6);
         // two of eight missing: the mod's own points stay
         let own = "[REAR]\nWBCAR_TOP_FRONT=0.3,0.1,0.2\nWBCAR_TOP_REAR=0.3,0.1,-0.2\nWBCAR_BOTTOM_FRONT=0.31,-0.1,0.2\nWBCAR_BOTTOM_REAR=0.3,-0.1,-0.2\nWBTYRE_TOP=0.1,0.1,0\nWBTYRE_BOTTOM=0.1,-0.1,0\n";
-        let (n, m, said) = stand_in(&parse(own), "REAR", "DWB");
+        let (n, m, said) = stand_in(&parse(own), "REAR", "DWB", None);
         assert!(n == 2 && said.contains("WBCAR_STEER, WBTYRE_STEER"), "{said}");
         assert!((x(&m, 3) - 0.31).abs() < 1e-6 && (x(&m, 7) - 0.517).abs() < 1e-6);
         // strut points under a type we do not know: a strut
         let strut = "[FRONT]\nSTRUT_CAR=0.1,0.4,0\nSTRUT_TYRE=0.05,-0.1,0\nWBCAR_BOTTOM_FRONT=0.4,-0.1,0.2\nWBCAR_BOTTOM_REAR=0.4,-0.1,-0.1\nWBTYRE_BOTTOM=0.07,-0.1,0\nWBCAR_STEER=0.4,-0.1,-0.1\nWBTYRE_STEER=0.1,-0.1,-0.1\n";
-        assert_eq!(stand_in(&parse(strut), "FRONT", "STRUT2").0, 3);
+        assert_eq!(stand_in(&parse(strut), "FRONT", "STRUT2", None).0, 3);
     }
 
     #[test]

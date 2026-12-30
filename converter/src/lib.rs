@@ -13,6 +13,7 @@ pub mod ac1 {
     pub mod acd;
     pub mod ai;
     pub mod car;
+    pub mod csp;
     pub mod ini;
     pub mod kn5;
     pub mod kn5_protection;

@@ -15,6 +15,8 @@
 //! front-wing table and POSITION 1:1. A car whose wings run on the steep part
 //! of a table in EVO but not in AC1 sits differently: see suspension.rs,
 //! heave springs.
+//! CSP's aero maps ([MAP_n]) become wings of fixed lift and drag at the resting
+//! ride heights (`ac1::csp::aero_maps`).
 //! AC1 wing controllers (DYNAMIC_CONTROLLER) and adjustable wing angles in
 //! the setup are not converted (a note says so).
 
@@ -25,7 +27,13 @@ use super::{ac1_v3, Ctx};
 use crate::io::pb::{Msg, Val};
 
 pub fn write(c: &mut Ctx) -> Result<()> {
-    let a = c.ini("aero.ini").clone();
+    let mut a = c.ini("aero.ini").clone();
+    // CSP's aero maps as wings, at the ride heights the suspension stage left
+    let height = c.d.target_height_mm.map(|h| h / 1000.0);
+    for n in crate::ac1::csp::aero_maps(&mut a, &|f: &str| c.data_text(f).map(String::from), height, c.d.wheelbase, c.d.cg_front) {
+        c.note(n);
+    }
+    let a = a;
     let tmpl = c.cd.sub(12).and_then(|x| x.subs(3).into_iter().next()).unwrap_or_default();
     let mut wings: Vec<(Msg, bool)> = Vec::new();
     let mut curves: Vec<(String, Vec<u8>)> = Vec::new();

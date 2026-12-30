@@ -294,6 +294,9 @@ pub fn write(files: &mut Files, id: &str, stem: &str, car: &Car, frame: &Frame, 
     let (p, why) = profile::resolve(car, choice);
     c.d.profile = p;
     c.note(why);
+    for n in &car.csp_notes {
+        c.note(n.clone());
+    }
     chassis::general(&mut c)?;
     engine::write(&mut c)?;
     drivetrain::write(&mut c)?;

@@ -57,9 +57,48 @@ struct Ax {
     brake_dx: Option<f64>,
     /// ANGULAR_INERTIA, kg m^2
     inertia: Option<f64>,
+    /// where the grip was read
+    grip: Grip,
 }
 
-fn read_ax(t: &Ini, s: &str, fz: f64) -> Option<Ax> {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    /// DY_REF / DX_REF, or the pre-v10 DY0 / DY1
+    Numbers,
+    /// DY_CURVE / DX_CURVE, the friction coefficient by load
+    Curves,
+    /// nowhere: DEFAULT_MU stands in
+    Missing,
+}
+
+/// The grip of a tyre whose tyres.ini gives none (AC1's own DY0 default).
+const DEFAULT_MU: f64 = 1.2;
+/// Below this a friction coefficient is a placeholder, not a tyre (AC1's
+/// studless ice tyres on tarmac: about 0.8).
+const MIN_MU: f64 = 0.2;
+
+/// One axis of AC1's grip at the load `fz` (N) and where it came from.
+/// `reference` and `base` are DY_REF / DY0 (or DX_...), at 0 where a car keeps
+/// its grip in `curve` instead. The Spec Racer Ford Gen 2 has DY0=0 and
+/// DY_REF=0 beside its DY_CURVE: read as numbers they gave tyres without any
+/// grip, and the car slid sideways as soon as it was driven (30 Dec 2026).
+fn grip(reference: Option<f64>, ls: Option<f64>, fz0: f64, base: Option<f64>, slope: Option<f64>, curve: &[(f64, f64)], fz: f64) -> Option<(f64, Grip)> {
+    let sound = |v: f64| v.is_finite() && v > MIN_MU;
+    if let Some(d) = reference.filter(|d| *d > 0.0) {
+        let mu = d * (fz / fz0).powf(ls.unwrap_or(0.8) - 1.0);
+        if sound(mu) {
+            return Some((mu, Grip::Numbers));
+        }
+    }
+    if let Some(mu) = crate::ac1::ini::lut_at(curve, fz).filter(|v| sound(*v)) {
+        return Some((mu, Grip::Curves));
+    }
+    // pre-v10 tyres: D = DY0 + DY1 x Fz (kN)
+    let mu = base.unwrap_or(DEFAULT_MU) + slope.unwrap_or(0.0) * fz / 1000.0;
+    sound(mu).then_some((mu, Grip::Numbers))
+}
+
+fn read_ax(t: &Ini, s: &str, fz: f64, lut: &dyn Fn(&str) -> Vec<(f64, f64)>) -> Option<Ax> {
     if !t.has(s) {
         return None;
     }
@@ -68,15 +107,12 @@ fn read_ax(t: &Ini, s: &str, fz: f64) -> Option<Ax> {
     let width = g("WIDTH").filter(|v| *v > 0.05 && *v < 1.0).unwrap_or(0.2);
     let rim = g("RIM_RADIUS").filter(|v| *v > 0.05 && *v < radius).unwrap_or(radius - 0.1);
     let fz0 = g("FZ0").filter(|v| *v > 100.0).unwrap_or(fz);
-    let mu = |dref: Option<f64>, d0: Option<f64>, d1: Option<f64>, ls: Option<f64>| -> f64 {
-        match dref {
-            Some(d) => d * (fz / fz0).powf(ls.unwrap_or(0.8) - 1.0),
-            // pre-v10 tyres: D = DY0 + DY1 x Fz (kN)
-            None => d0.unwrap_or(1.2) + d1.unwrap_or(0.0) * fz / 1000.0,
-        }
-    };
-    let mu_y = mu(g("DY_REF"), g("DY0"), g("DY1"), g("LS_EXPY"));
-    let mu_x = mu(g("DX_REF"), g("DX0"), g("DX1"), g("LS_EXPX"));
+    let curve = |k: &str| t.get(s, k).map(lut).unwrap_or_default();
+    let y = grip(g("DY_REF"), g("LS_EXPY"), fz0, g("DY0"), g("DY1"), &curve("DY_CURVE"), fz);
+    let x = grip(g("DX_REF"), g("LS_EXPX"), fz0, g("DX0"), g("DX1"), &curve("DX_CURVE"), fz);
+    // one axis without a usable number takes the other's
+    let (mu_y, from) = y.or(x).unwrap_or((DEFAULT_MU, Grip::Missing));
+    let mu_x = x.map(|v| v.0).unwrap_or(mu_y);
     Some(Ax {
         name: t.get(s, "NAME").unwrap_or("Tyre").to_string(),
         short: t.get(s, "SHORT_NAME").unwrap_or("T").to_string(),
@@ -89,6 +125,7 @@ fn read_ax(t: &Ini, s: &str, fz: f64) -> Option<Ax> {
         falloff: g("FALLOFF_LEVEL").filter(|v| *v > 0.3 && *v <= 1.0).zip(g("FALLOFF_SPEED").filter(|v| *v > 0.0)),
         brake_dx: g("BRAKE_DX_MOD").filter(|v| v.abs() < 0.5),
         inertia: g("ANGULAR_INERTIA").filter(|v| *v > 0.1 && *v < 20.0),
+        grip: from,
     })
 }
 
@@ -532,7 +569,8 @@ pub fn write(c: &mut Ctx) -> Result<()> {
     let mut compounds: Vec<(Ax, Ax)> = Vec::new();
     for k in 0..16 {
         let (sf, sr) = if k == 0 { ("FRONT".to_string(), "REAR".to_string()) } else { (format!("FRONT_{k}"), format!("REAR_{k}")) };
-        let (Some(fa), Some(ra)) = (read_ax(&t, &sf, fz[0]), read_ax(&t, &sr, fz[1])) else {
+        let lut = |v: &str| c.lut(v);
+        let (Some(fa), Some(ra)) = (read_ax(&t, &sf, fz[0], &lut), read_ax(&t, &sr, fz[1], &lut)) else {
             if k == 0 {
                 anyhow::bail!("tyres.ini has no [FRONT] / [REAR] compound");
             }
@@ -544,6 +582,14 @@ pub fn write(c: &mut Ctx) -> Result<()> {
     if compounds.len() > 10 {
         c.note(format!("physics: {} AC1 compounds; the first 10 are kept", compounds.len()));
         compounds.truncate(10);
+    }
+    let from = |g: Grip| -> Vec<usize> { (0..compounds.len()).filter(|k| compounds[*k].0.grip == g || compounds[*k].1.grip == g).collect() };
+    let (curves, missing) = (from(Grip::Curves), from(Grip::Missing));
+    if !curves.is_empty() {
+        c.note(format!("physics: compound(s) {curves:?}: AC1 grip read from the tyres' load curves (DY_CURVE / DX_CURVE)"));
+    }
+    if !missing.is_empty() {
+        c.note(format!("physics: compound(s) {missing:?}: tyres.ini gives no usable grip; {DEFAULT_MU} stands in"));
     }
     let default = default.min(compounds.len() - 1);
     let balance = c.d.profile.rules().tyre_balance;
@@ -696,7 +742,34 @@ pub fn write(c: &mut Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{brake_dx, class_of, slick_look, BrakeDx};
+    use super::{brake_dx, class_of, grip, read_ax, slick_look, BrakeDx, Grip};
+
+    #[test]
+    fn grip_kept_in_curves_is_read_from_them() {
+        // the Spec Racer Ford Gen 2: every grip number 0, the grip in curves
+        let t = crate::ac1::ini::parse("[FRONT]\nNAME=S\nWIDTH=0.185\nRADIUS=0.2761\nRIM_RADIUS=0.1905\nFZ0=3000\nLS_EXPY=0\nLS_EXPX=0\nDY_REF=0\nDX_REF=0\nDY_CURVE=lat.lut\nDX_CURVE=long.lut\nDY0=0.00\nDY1=0.00\nDX0=0.00\nDX1=0.00\n");
+        let lut = |f: &str| match f {
+            "lat.lut" => vec![(1000.0, 1.407), (1500.0, 1.284), (2000.0, 1.212)],
+            "long.lut" => vec![(1000.0, 1.519), (1500.0, 1.398), (2000.0, 1.327)],
+            _ => vec![],
+        };
+        let a = read_ax(&t, "FRONT", 1500.0, &lut).unwrap();
+        assert!((a.mu_y - 1.284).abs() < 1e-9 && (a.mu_x - 1.398).abs() < 1e-9 && a.grip == Grip::Curves);
+        // the curve files missing: a plain tyre, never one without grip
+        let a = read_ax(&t, "FRONT", 1500.0, &|_: &str| vec![]).unwrap();
+        assert!(a.mu_y == 1.2 && a.mu_x == 1.2 && a.grip == Grip::Missing);
+    }
+
+    #[test]
+    fn grip_numbers_read_as_before() {
+        let c = [(1000.0, 0.9), (5000.0, 0.9)];
+        // DY_REF with its load exponent, also beside a curve
+        let (mu, from) = grip(Some(1.3), Some(0.85), 3000.0, None, None, &c, 4000.0).unwrap();
+        assert!((mu - 1.3 * (4.0f64 / 3.0).powf(-0.15)).abs() < 1e-12 && from == Grip::Numbers);
+        // pre-v10: DY0 + DY1 x kN, and its default
+        assert_eq!(grip(None, None, 3000.0, Some(1.3), Some(-0.05), &[], 2000.0), Some((1.2, Grip::Numbers)));
+        assert_eq!(grip(None, None, 3000.0, None, None, &[], 2000.0), Some((1.2, Grip::Numbers)));
+    }
 
     #[test]
     fn ac1_brake_grip_on_racing_slicks_only() {

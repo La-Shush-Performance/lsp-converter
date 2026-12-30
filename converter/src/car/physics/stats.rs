@@ -197,6 +197,35 @@ pub fn cardata_of<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
     cars.first().map(|s| s.to_string())
 }
 
+/// A tyre (TyreData) whose grip at its reference load, sideways or forward
+/// (modelData f1 `Dy0`, f2 `Dx0`), is about none. The Spec Racer Ford Gen 2
+/// passed every check with both at 0 and slid sideways off the spot (30 Dec
+/// 2026).
+fn no_grip(tyre: &Msg) -> Option<String> {
+    let md = tyre.sub(4)?;
+    let (y, x) = (rf(&md, 1).unwrap_or(0.0), rf(&md, 2).unwrap_or(0.0));
+    // written so that a NaN fails too
+    (!(y > 0.3 && x > 0.3)).then(|| format!("has no grip (sideways {y:.3}, forward {x:.3}) - the car slides as if on ice"))
+}
+
+/// The front steering arm (double wishbone, strut) on the other side of the
+/// axle from the steer ratio's sign, which EVO reads as the rack's side
+/// (chassis.rs, `evo_signs`).
+fn steer_side(cd: &Msg) -> Option<String> {
+    let g = cd.sub(2)?.sub(40)?;
+    let (ball, arm) = match (g.sub(2), g.sub(3)) {
+        (Some(d), _) => (d.sub(6)?, d.sub(8)?),
+        (_, Some(d)) => (d.sub(5)?, d.sub(7)?),
+        _ => return None,
+    };
+    let lever = rf(&arm, 3).unwrap_or(0.0) - rf(&ball, 3).unwrap_or(0.0);
+    let ratio = rf(&cd.sub(8)?, 3)?;
+    (lever.abs() > 0.03 && lever * ratio < 0.0).then(|| format!(
+        "physics: the front steering arm is {:.0} mm {} the axle but the steer ratio is {ratio:.1} - the front wheels steer the wrong way",
+        lever.abs() * 1000.0, if lever > 0.0 { "ahead of" } else { "behind" }
+    ))
+}
+
 /// Every check of the converted physics: (errors, warnings).
 pub fn validate(files: &BTreeMap<String, Vec<u8>>, game: Option<&crate::io::kspkg::Pkg>) -> (Vec<String>, Vec<String>) {
     let (mut err, mut warn) = (Vec::new(), Vec::new());
@@ -223,6 +252,13 @@ pub fn validate(files: &BTreeMap<String, Vec<u8>>, game: Option<&crate::io::kspk
             err.push(format!("physics: {p} does not parse as protobuf"));
         }
     }
+    // tyres that hold the road, wheels that steer the right way
+    for (p, b) in files.iter().filter(|(p, _)| p.to_lowercase().ends_with(".tyre")) {
+        if let Some(e) = Msg::parse(b).ok().and_then(|m| no_grip(&m)) {
+            err.push(format!("physics: {} {e}", p.rsplit('\\').next().unwrap_or(p)));
+        }
+    }
+    warn.extend(steer_side(&cd));
     // inline copies equal their standalone files
     let enc = |v: &Val| match v { Val::Bytes(b) => Some(b.clone()), Val::Msg(m) => Some(m.encode()), _ => None };
     let mut pairs: Vec<(String, Option<Vec<u8>>, String)> = Vec::new();
@@ -297,8 +333,41 @@ fn outside_stock(d: &Derived) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::outside_stock;
-    use crate::car::physics::Derived;
+    use super::{no_grip, outside_stock, steer_side};
+    use crate::car::physics::{pbx, Derived};
+    use crate::io::pb::{Msg, Val};
+
+    #[test]
+    fn a_tyre_without_grip_is_an_error() {
+        let tyre = |y: f64, x: f64| {
+            let (mut t, mut md) = (Msg::default(), Msg::default());
+            pbx::f(&mut md, 1, y);
+            pbx::f(&mut md, 2, x);
+            t.set(4, Val::Msg(md));
+            t
+        };
+        assert!(no_grip(&tyre(1.25, 1.3)).is_none());
+        assert!(no_grip(&tyre(0.0, 0.0)).unwrap().contains("no grip"));
+        assert!(no_grip(&tyre(1.2, f64::NAN)).is_some());
+    }
+
+    #[test]
+    fn a_steering_arm_on_the_wrong_side_is_said() {
+        let car = |arm_z: f64, ratio: f64| {
+            let (mut cd, mut sp, mut g, mut d, mut k) = (Msg::default(), Msg::default(), Msg::default(), Msg::default(), Msg::default());
+            d.set(6, pbx::v3([0.07, -0.1, 0.006]));
+            d.set(8, pbx::v3([0.08, -0.02, arm_z]));
+            g.set(2, Val::Msg(d));
+            sp.set(40, Val::Msg(g));
+            cd.set(2, Val::Msg(sp));
+            pbx::f(&mut k, 3, ratio);
+            cd.set(8, Val::Msg(k));
+            cd
+        };
+        // the Spec Racer Ford: arm ahead, positive ratio; an AE86: behind, negative
+        assert!(steer_side(&car(0.12, 14.8)).is_none() && steer_side(&car(-0.12, -16.0)).is_none());
+        assert!(steer_side(&car(-0.073, 14.8)).unwrap().contains("wrong way"));
+    }
 
     #[test]
     fn wheel_size_and_cog_height_ranges() {

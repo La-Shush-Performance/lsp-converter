@@ -39,6 +39,8 @@ pub struct Car {
     pub ui_text: String,
     /// skin folders in folder order (sorted by name, as AC1 lists them)
     pub skins: Vec<String>,
+    /// what `ac1::csp` put into AC1's own keys, for the conversion log
+    pub csp_notes: Vec<String>,
     /// the ini files parsed once: lower-case name -> Ini
     inis: BTreeMap<String, Ini>,
 }
@@ -130,7 +132,8 @@ impl Car {
             bail!("{folder} is one of Kunos's own Assetto Corsa cars, so it can't be converted. This converter is for community mods");
         }
         let data = crate::ac1::acd::read_car_data(dir)?;
-        let inis: BTreeMap<String, Ini> = data.iter().filter(|(k, _)| k.ends_with(".ini")).map(|(k, v)| (k.clone(), ini::parse(v))).collect();
+        let mut inis: BTreeMap<String, Ini> = data.iter().filter(|(k, _)| k.ends_with(".ini")).map(|(k, v)| (k.clone(), ini::parse(v))).collect();
+        let csp_notes = crate::ac1::csp::adapt(&mut inis, &data);
         let (kn5_path, lod0_out, lods) = models(dir, &inis)?;
         let kn5_map = kn5_protection::open(&kn5_path).with_context(|| format!("{}: opening the kn5", kn5_path.display()))?;
         if kn5::protected(&kn5_map) {
@@ -140,7 +143,7 @@ impl Car {
         let ui_text = find_ci(&dir.join("ui"), "ui_car.json").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let mut skins: Vec<String> = std::fs::read_dir(dir.join("skins")).map(|r| r.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
         skins.sort_by_key(|s| s.to_lowercase());
-        Ok(Car { dir: dir.to_path_buf(), folder, data, kn5_path, kn5_map, lods, lod0_out, collider, ui_text, skins, inis })
+        Ok(Car { dir: dir.to_path_buf(), folder, data, kn5_path, kn5_map, lods, lod0_out, collider, ui_text, skins, csp_notes, inis })
     }
 
     /// LOD0, parsed (slices into the memory map).
