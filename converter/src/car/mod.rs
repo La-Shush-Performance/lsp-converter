@@ -452,7 +452,7 @@ pub fn convert(o: &Opts) -> Result<Report> {
     }
     let mut frame = frame::Frame::build(&car, &k);
     notes.extend(frame.notes.iter().cloned());
-    let insts = geometry::flatten(&k, &mut notes);
+    let mut insts = geometry::flatten_with(&k, &leds::nodes(&car), &mut notes);
     let mut hints = materials::Hints::from_data(car.ini("lights.ini"), car.ini("mirrors.ini"), skin_textures(&car));
     hints.paint = materials::paint_fallback(&k.materials, &hints);
     // what only some skins carry: car parts, out of the body
@@ -513,6 +513,7 @@ pub fn convert(o: &Opts) -> Result<Report> {
     // overwrites the donor's materials)
     let lamp_plan = lights::prepare(&car, &insts, &frame, &mut hints);
     let led_plan = leds::prepare(&car, &insts, &files, &id, &mut hints);
+    notes.extend(leds::uncover(&mut insts, &k.materials, &led_plan));
     let disp_plan = display::prepare(&car, &frame, &files, &id);
     notes.extend(lamp_plan.notes.iter().cloned());
     notes.extend(led_plan.notes.iter().cloned());

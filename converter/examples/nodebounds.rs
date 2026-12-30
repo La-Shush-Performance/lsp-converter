@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
     let f = Frame::build(&car, &k);
     let filters: Vec<String> = args[1..].iter().map(|s| s.to_lowercase()).collect();
     let mut notes = Vec::new();
-    let insts = geometry::flatten(&k, &mut notes);
+    let insts = geometry::flatten_with(&k, &aceconv::car::leds::nodes(&car), &mut notes);
     println!("datum ({:.3}, {:.3}, {:.3})", f.datum[0], f.datum[1], f.datum[2]);
     for i in &insts {
         let mat = k.materials.get(i.material).map(|m| m.name.as_str()).unwrap_or("?");

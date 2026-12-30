@@ -22,7 +22,13 @@
 //! `[ITEM_n]` PARENT (a `DISPLAY_DATA*` dummy), POSITION (in the dummy's
 //! frame), TYPE (GEAR, SPEED, RPM, RPM_GRAPH, CLOCK, WATER_TEMP, FUEL,
 //! TURBO, LAPTIME, BEST_LAP, CURRENT_LAP, TC / ABS_LEVEL, PLACE_HOLDER +
-//! TEXT...), SIZE (character height, m), COLOR, FONT, ALIGN. The dummy's
+//! TEXT...), SIZE (m), COLOR, FONT, ALIGN. A text stands ON its POSITION:
+//! the font picture's full height, scaled to SIZE, goes from y = 0 up
+//! (acs.exe: `StringBlitter3D::blitString` and `V2`, vertices at y 0 and
+//! scale x picture height, `DigitalItem`: scale = SIZE / picture height); a
+//! rev graph too, from y = 0 up to HEIGHT (`DisplayNode::drawBase`). The
+//! digits fill part of that height, 0.16 to 0.73 from its top in the median
+//! of the 68 AC1 fonts, 0.05 to 0.22 in some. The dummy's
 //! XY plane is the screen and its +Z points away from the driver (ks_porsche_
 //! 911_gt3_rs DISPLAY_DATA_0: x = car left, z = forward, tilted 13 deg), so
 //! the driver's left-to-right is the dummy's -x: the page's u runs along -x,
@@ -31,8 +37,8 @@
 //! # Ours (the page design)
 //!
 //! One page per dummy laid out over all its items; the items at their AC1
-//! places and sizes in the game's digital font (digital-7) or Roboto
-//! Condensed on a dark background; RPM_GRAPH as a bar from its AC1 textures;
+//! places in the game's digital font (digital-7) or Roboto Condensed, their
+//! digits where and as tall as the AC1 font's, on a dark background; RPM_GRAPH as a bar from its AC1 textures;
 //! the rpm readout turns red from 95 % of the car's own limiter. The page is
 //! shown on one quad per cluster of items (items closer than 0.8 character
 //! heights), 1.5 mm in front of the AC1 screen, so the AC1 dials between
@@ -51,6 +57,8 @@ pub struct Item {
     /// position in the dummy's frame (m)
     pub pos: [f64; 3],
     pub size: f64,
+    /// top and bottom of the font's digits, from the top as shares of SIZE
+    pub digits: [f64; 2],
     pub colour: [f32; 3],
     pub font: String,
     pub align: String,
@@ -78,6 +86,24 @@ pub struct DisplayPlan {
 const SUPPORTED: &[&str] = &["GEAR", "SPEED", "RPM", "RPM_GRAPH", "CLOCK", "WATER_TEMP", "FUEL", "TURBO", "PLACE_HOLDER", "AMBIENT_TEMP", "OIL_TEMP",
     "LAPTIME", "BEST_LAP", "CURRENT_LAP", "TC_LEVEL", "ABS_LEVEL"];
 
+/// Where a font of AC1's `content\fonts` has its digits: top and bottom,
+/// from the top as shares of the picture's height. The `.txt` lists the left
+/// edge of each character from the space on, as a share of its width.
+fn digits_of(fonts: &std::path::Path, name: &str) -> Option<[f64; 2]> {
+    let txt = std::fs::read(crate::ac1::car::find_ci(fonts, &format!("{name}.txt"))?).ok()?;
+    let at: Vec<f64> = String::from_utf8_lossy(&txt).split_whitespace().map_while(|w| w.parse().ok()).collect();
+    let img = image::open(crate::ac1::car::find_ci(fonts, &format!("{name}.png"))?).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let zero = ('0' as usize) - 0x20;
+    let (x0, x1) = ((at.get(zero)? * w as f64) as u32, ((at.get(zero + 10)? * w as f64) as u32).min(w));
+    let inked = |y: &u32| (x0..x1).any(|x| {
+        let p = img.get_pixel(x, *y).0;
+        p[3] as u32 * p[0].max(p[1]).max(p[2]) as u32 > 96 * 255
+    });
+    let (top, bottom) = ((0..h).find(inked)? as f64 / h as f64, (0..h).rev().find(inked)? as f64 / h as f64 + 1.0 / h as f64);
+    (bottom - top > 0.1).then_some([top, bottom])
+}
+
 pub fn prepare(car: &Car, f: &Frame, files: &Files, id: &str) -> DisplayPlan {
     let mut p = DisplayPlan {
         screens: Vec::new(),
@@ -86,6 +112,9 @@ pub fn prepare(car: &Car, f: &Frame, files: &Files, id: &str) -> DisplayPlan {
         notes: Vec::new(),
     };
     let di = car.ini("digital_instruments.ini");
+    // content\cars\<car> -> content\fonts
+    let fonts = car.dir.join("..").join("..").join("fonts");
+    let mut known: std::collections::HashMap<String, Option<[f64; 2]>> = std::collections::HashMap::new();
     let mut skipped = 0;
     for (sec, kv) in di.sections.iter() {
         if !sec.starts_with("ITEM_") {
@@ -106,12 +135,15 @@ pub fn prepare(car: &Car, f: &Frame, files: &Files, id: &str) -> DisplayPlan {
         let col = fx::rgb(kv.get("COLOR"));
         let col = if col == [0.0; 3] { [1.0; 3] } else { fx::hue(col) };
         let tex = |k: &str| kv.get(k).and_then(|n| crate::ac1::car::find_ci(&car.dir.join("texture"), n.trim()).or_else(|| crate::ac1::car::find_ci(&car.dir, n.trim()))).map(|p| p.to_string_lossy().into_owned());
+        let font = kv.get("FONT").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let digits = known.entry(font.clone()).or_insert_with(|| digits_of(&fonts, &font)).unwrap_or(DIGITS);
         let item = Item {
             kind: kind.clone(),
+            digits,
             pos: [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), v.get(2).copied().unwrap_or(0.0)],
             size: num("SIZE", 0.01).abs().max(0.002),
             colour: col,
-            font: kv.get("FONT").cloned().unwrap_or_default().to_lowercase(),
+            font,
             align: kv.get("ALIGN").map(|s| s.trim().to_uppercase()).unwrap_or_else(|| "LEFT".into()),
             text: kv.get("TEXT").cloned().unwrap_or_default(),
             wh: [num("WIDTH", 0.1).abs(), num("HEIGHT", 0.02).abs()],
@@ -129,6 +161,15 @@ pub fn prepare(car: &Car, f: &Frame, files: &Files, id: &str) -> DisplayPlan {
     p
 }
 
+/// The digits of a usual AC1 font (digital_mid), when the car's is not there.
+const DIGITS: [f64; 2] = [0.16, 0.81];
+
+/// Font size (m) that makes the page's digits as tall as the AC1 font's.
+fn em(it: &Item) -> f64 {
+    let (_, top, bottom) = font_of(&it.font);
+    it.size * (it.digits[1] - it.digits[0]) / (bottom - top)
+}
+
 /// Rough width (m) of an item: characters x 0.6 x height.
 fn item_width(it: &Item) -> f64 {
     let chars = match it.kind.as_str() {
@@ -141,14 +182,15 @@ fn item_width(it: &Item) -> f64 {
         "PLACE_HOLDER" => it.text.chars().count().max(1) as f64,
         _ => 3.0,
     };
-    if it.kind == "RPM_GRAPH" { it.wh[0] } else { chars * 0.6 * it.size }
+    if it.kind == "RPM_GRAPH" { it.wh[0] } else { chars * 0.6 * em(it) }
 }
 
-/// Item extent in page axes (u = -x, v = -y of the dummy): (u0, u1, v0, v1).
+/// Item extent in page axes (u = -x, v = -y of the dummy): (u0, u1, v0, v1),
+/// for a text its digits'.
 fn extent(it: &Item) -> (f64, f64, f64, f64) {
     let (u, v) = (-it.pos[0], -it.pos[1]);
     if it.kind == "RPM_GRAPH" {
-        return (u, u + it.wh[0], v, v + it.wh[1]);
+        return (u, u + it.wh[0], v - it.wh[1], v);
     }
     let w = item_width(it);
     let (a, b) = match it.align.as_str() {
@@ -156,7 +198,7 @@ fn extent(it: &Item) -> (f64, f64, f64, f64) {
         "RIGHT" => (u - w, u),
         _ => (u, u + w),
     };
-    (a, b, v - it.size / 2.0, v + it.size / 2.0)
+    (a, b, v - it.size * (1.0 - it.digits[0]), v - it.size * (1.0 - it.digits[1]))
 }
 
 fn binding(it: &Item, limiter: f64) -> (String, String) {
@@ -181,11 +223,13 @@ fn binding(it: &Item, limiter: f64) -> (String, String) {
     }
 }
 
-fn font_of(name: &str) -> &'static str {
+/// The page's font for an AC1 one, and top and bottom of its digits in a line
+/// of its own size (measured from the game's ttf files).
+fn font_of(name: &str) -> (&'static str, f64, f64) {
     if ["digital", "led", "lcd", "german", "f2004", "audi", "s2000", "ttcup", "e92"].iter().any(|k| name.contains(k)) {
-        "ac1digital"
+        ("ac1digital", 0.17, 0.824)
     } else {
-        "ac1text"
+        ("ac1text", 0.129, 0.86)
     }
 }
 
@@ -240,7 +284,7 @@ pub fn page(s: &Screen, idx: usize, limiter: f64) -> Page {
     }
     for a in 0..ext.len() {
         for b in a + 1..ext.len() {
-            let gap = s.items[a].size.max(s.items[b].size) * 0.8;
+            let gap = em(&s.items[a]).max(em(&s.items[b])) * 0.8;
             let (ea, eb) = (ext[a], ext[b]);
             if ea.0 - gap < eb.1 && eb.0 - gap < ea.1 && ea.2 - gap < eb.3 && eb.2 - gap < ea.3 {
                 let (ra, rb) = (root(&mut group, a), root(&mut group, b));
@@ -264,7 +308,7 @@ pub fn page(s: &Screen, idx: usize, limiter: f64) -> Page {
                 a1 = a1.max(ext[k].1);
                 b0 = b0.min(ext[k].2);
                 b1 = b1.max(ext[k].3);
-                sz = sz.max(s.items[k].size);
+                sz = sz.max(em(&s.items[k]));
             }
         }
         let m = sz * 0.3;
@@ -315,12 +359,14 @@ pub fn page(s: &Screen, idx: usize, limiter: f64) -> Page {
             bars.push((k, w, it.rpm_max.max(1000.0)));
             continue;
         }
-        let fs = it.size * sy;
+        let fs = em(it) * sy;
         let w = (e.1 - e.0) * sx;
+        let (family, top, _) = font_of(&it.font);
+        let y = y - top * fs;
         let align = match it.align.as_str() { "CENTER" => "center", "RIGHT" => "right", _ => "left" };
         let cls = if it.kind == "RPM" { "item rpm" } else { "item" };
         css.push_str(&format!("#i{k} {{ left: {x:.0}px; top: {y:.0}px; width: {w:.0}px; font-size: {fs:.0}px; font-family: {}; color: {}; text-align: {align}; }}\n",
-            font_of(&it.font), hex(it.colour)));
+            family, hex(it.colour)));
         let (b, text) = binding(it, limiter);
         if b.is_empty() {
             html.push_str(&format!("    <div id=\"i{k}\" class=\"{cls}\">{}</div>\n", esc(&text)));
@@ -520,12 +566,37 @@ mod tests {
 
     #[test]
     fn page_binds_speed_gear_rpm() {
-        let it = |k: &str, x: f64| Item { kind: k.into(), pos: [x, 0.0, 0.0], size: 0.01, colour: [1.0; 3], font: "digital_big".into(), align: "CENTER".into(), text: String::new(), wh: [0.1, 0.02], rpm_max: 8000.0, textures: [None, None] };
+        let it = |k: &str, x: f64| Item { kind: k.into(), pos: [x, 0.0, 0.0], size: 0.01, digits: DIGITS, colour: [1.0; 3], font: "digital_big".into(), align: "CENTER".into(), text: String::new(), wh: [0.1, 0.02], rpm_max: 8000.0, textures: [None, None] };
         let s = Screen { parent: "DISPLAY_DATA".into(), world: frame::I4, items: vec![it("GEAR", 0.0), it("SPEED", 0.03), it("RPM", -0.03)] };
         let p = page(&s, 0, 7000.0);
         assert!(p.html.contains("ModelCurrentCar.gear") && p.html.contains("display_speed_kmh") && p.html.contains("ModelCurrentCar.rpm"));
         assert!(p.js.contains("AC1_LIMITER = 7000"));
         // u runs along -x: the item at +x is at the page's left
         assert!(p.quads[0].0[0][0] > p.quads[0].0[1][0]);
+    }
+
+    #[test]
+    fn a_text_stands_on_its_position() {
+        let mut it = Item { kind: "SPEED".into(), pos: [0.0, 0.002, 0.0], size: 0.0145, digits: DIGITS, colour: [1.0; 3], font: "digital_mid".into(), align: "RIGHT".into(), text: String::new(), wh: [0.1, 0.02], rpm_max: 8000.0, textures: [None, None] };
+        // the Street's speed: its digits from 2.8 to 12.2 mm above POSITION
+        let e = extent(&it);
+        assert!((-e.3 - 0.002 - 0.0145 * 0.19).abs() < 1e-9 && (-e.2 - 0.002 - 0.0145 * 0.84).abs() < 1e-9, "{e:?}");
+        // digital-7 has them as tall in its line: the size stays
+        assert!((em(&it) / it.size - 0.994).abs() < 0.01);
+        // a font that fills a sixth of its picture (AC1's "arial")
+        it.digits = [0.05, 0.22];
+        assert!((em(&it) / it.size - 0.26).abs() < 0.01);
+        let s = Screen { parent: "D".into(), world: frame::I4, items: vec![it] };
+        let p = page(&s, 0, 7000.0);
+        // the page's digits are where AC1's are: 0.22 from its top is their bottom
+        let px = |k: &str| p.css.split("#i0 {").nth(1).and_then(|c| c.split(&format!("{k}: ")).nth(1)).and_then(|c| c.split("px").next()).and_then(|n| n.parse::<f64>().ok()).unwrap();
+        let (corner, uv) = &p.quads[0];
+        let mm = |y: f64| corner[0][1] + (y / p.height as f64 - uv[1] as f64) / (uv[3] - uv[1]) as f64 * (corner[2][1] - corner[0][1]);
+        let bottom = mm(px("top") + 0.824 * px("font-size"));
+        assert!((bottom - 0.002 - 0.0145 * 0.78).abs() < 2e-4, "{bottom}");
+        // a rev graph goes up from its POSITION
+        let g = Item { kind: "RPM_GRAPH".into(), pos: [0.0, 0.01, 0.0], size: 0.01, digits: DIGITS, colour: [1.0; 3], font: String::new(), align: "LEFT".into(), text: String::new(), wh: [0.1, 0.02], rpm_max: 8000.0, textures: [None, None] };
+        let e = extent(&g);
+        assert!((-e.2 - 0.03).abs() < 1e-9 && (-e.3 - 0.01).abs() < 1e-9);
     }
 }

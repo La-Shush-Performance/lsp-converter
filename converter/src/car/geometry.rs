@@ -19,7 +19,7 @@
 //! is kept and each copy is pushed 0.4 mm out along its own normal (ours):
 //! no coincident depth, no self-shadowing between the copies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ac1::kn5::{Kn5, Mesh, Node, NodeKind};
 use crate::car::frame::{self, M4};
@@ -63,6 +63,13 @@ fn seg_eq(s: &str, a: &str) -> bool {
 
 /// Every renderable mesh instance of the kn5.
 pub fn flatten<'k>(k: &'k Kn5<'k>, notes: &mut Vec<String>) -> Vec<Inst<'k>> {
+    flatten_with(k, &HashSet::new(), notes)
+}
+
+/// `flatten` that also takes the meshes named in `shown` (lower case) when
+/// the kn5 has them hidden: AC1 shows those itself while it runs, as a shift
+/// light at its rpm (the RSS Mercer's LED_0..4 and LED_9).
+pub fn flatten_with<'k>(k: &'k Kn5<'k>, shown: &HashSet<String>, notes: &mut Vec<String>) -> Vec<Inst<'k>> {
     struct Ctx {
         corner: Option<&'static str>,
         under: Under,
@@ -70,12 +77,13 @@ pub fn flatten<'k>(k: &'k Kn5<'k>, notes: &mut Vec<String>) -> Vec<Inst<'k>> {
         cockpit: bool,
         steer: bool,
     }
-    fn walk<'k>(n: &'k Node<'k>, parent: &M4, path: &str, root: bool, c: &Ctx, out: &mut Vec<Inst<'k>>, dropped: &mut usize) {
+    fn walk<'k>(n: &'k Node<'k>, parent: &M4, path: &str, root: bool, c: &Ctx, shown: &HashSet<String>, out: &mut Vec<Inst<'k>>, dropped: &mut usize) {
         let up = n.name.to_ascii_uppercase();
+        let named = !shown.is_empty() && shown.contains(&n.name.to_lowercase());
         let is_blur = up.starts_with("RIM_BLUR");
         // inactive subtrees are not shown by AC1 (except the rim blur, which
         // AC1 switches on with speed)
-        if !n.active && !is_blur && !root {
+        if !n.active && !is_blur && !root && !named {
             return;
         }
         if seg_eq(&n.name, "COCKPIT_LR") || up.starts_with("DAMAGE_") {
@@ -109,7 +117,7 @@ pub fn flatten<'k>(k: &'k Kn5<'k>, notes: &mut Vec<String>) -> Vec<Inst<'k>> {
             }
         }
         if let NodeKind::Mesh(m) = &n.kind {
-            let ok = m.renderable && m.visible && m.vertex_count > 0 && m.index_count() >= 3 && world.iter().all(|x| x.is_finite())
+            let ok = m.renderable && (m.visible || named) && m.vertex_count > 0 && m.index_count() >= 3 && world.iter().all(|x| x.is_finite())
                 && (0..m.vertex_count).all(|v| m.position(v).iter().all(|x| x.is_finite()));
             if ok {
                 out.push(Inst {
@@ -121,12 +129,12 @@ pub fn flatten<'k>(k: &'k Kn5<'k>, notes: &mut Vec<String>) -> Vec<Inst<'k>> {
             }
         }
         for ch in &n.children {
-            walk(ch, &world, &p, false, &cc, out, dropped);
+            walk(ch, &world, &p, false, &cc, shown, out, dropped);
         }
     }
     let mut out = Vec::new();
     let mut dropped = 0;
-    walk(&k.root, &frame::I4, "", true, &Ctx { corner: None, under: Under::Body, blur: false, cockpit: false, steer: false }, &mut out, &mut dropped);
+    walk(&k.root, &frame::I4, "", true, &Ctx { corner: None, under: Under::Body, blur: false, cockpit: false, steer: false }, shown, &mut out, &mut dropped);
     if dropped > 0 {
         notes.push(format!("geometry: {dropped} mesh(es) with non-finite positions or transforms dropped"));
     }

@@ -25,12 +25,14 @@
 //! is set past it, and a car without AC1 LEDs keeps none of the donor's
 //! rules (every group emptied).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 
 use crate::ac1::car::Car;
+use crate::ac1::kn5::Material;
 use crate::car::body::Plan;
+use crate::car::frame;
 use crate::car::fx;
 use crate::car::geometry::Inst;
 use crate::car::materials::{self, Hints, Kind};
@@ -45,8 +47,12 @@ pub struct Led {
     pub node: String,
     pub what: LedKind,
     pub colour: [f32; 3],
-    /// of an `[RPM_SERIE_n]`: ours is only a guess at its colour
-    pub series: bool,
+    /// AC1 hides it while it is off and shows it as painted (an
+    /// `[RPM_SERIE_n]`, a `[FUEL_WARNING_n]`), `colour` being our guess
+    /// where the mod declares none
+    pub painted: bool,
+    /// the colour is ours, not the mod's
+    pub guess: bool,
 }
 
 /// The LedLights the game has.
@@ -67,13 +73,23 @@ fn slots(series: &[Option<usize>]) -> Vec<Option<usize>> {
     }
     let long: usize = len.values().sum();
     let single = (series.len() - long).min(MOST.saturating_sub(len.len()));
-    let free = MOST - single;
+    // the short ones first, up to an even share each: 5 shift lights beside
+    // an 80-segment bar keep 5 lights
+    let mut by_len: Vec<(usize, usize)> = len.iter().map(|(s, n)| (*n, *s)).collect();
+    by_len.sort_unstable();
+    let (mut free, mut left) = (MOST - single, by_len.len());
+    let mut most: BTreeMap<usize, usize> = BTreeMap::new();
+    for (n, s) in by_len {
+        let k = (free / left).clamp(1, n);
+        most.insert(s, k);
+        free = free.saturating_sub(k);
+        left -= 1;
+    }
     let mut next = single;
     // series -> (its first light, how many)
-    let share: BTreeMap<usize, (usize, usize)> = len.iter().map(|(s, n)| {
-        let k = (free * n / long.max(1)).clamp(1, *n);
+    let share: BTreeMap<usize, (usize, usize)> = most.into_iter().map(|(s, k)| {
         next += k;
-        (*s, (next - k, k))
+        (s, (next - k, k))
     }).collect();
     let (mut alone, mut at) = (0, BTreeMap::<usize, usize>::new());
     series.iter().map(|s| match s {
@@ -92,8 +108,8 @@ fn slots(series: &[Option<usize>]) -> Vec<Option<usize>> {
 
 #[derive(Clone, Debug)]
 pub enum LedKind {
-    /// on above rpm; Some(hz) = blinks at the limiter
-    Rpm(f32, Option<f32>),
+    /// on above rpm; blinks from an rpm on, so many times a second
+    Rpm(f32, Option<(f32, f32)>),
     /// on below litres
     Fuel(f32),
 }
@@ -114,62 +130,90 @@ fn serie_colour(i: usize, n: usize) -> [f32; 3] {
     if t < 0.4 { [0.0, 1.0, 0.0] } else if t < 0.75 { [1.0, 0.8, 0.0] } else { [1.0, 0.0, 0.0] }
 }
 
+/// One LED the mod declares: its node, when it is on, its colour (None: the
+/// mod gives none, we guess one), the `[RPM_SERIE_n]` it is of.
+struct Want {
+    node: String,
+    what: LedKind,
+    colour: Result<[f32; 3], [f32; 3]>,
+    series: Option<usize>,
+}
+
+/// Every LED of `digital_instruments.ini`.
+fn wanted(car: &Car) -> Vec<Want> {
+    let mut want = Vec::new();
+    let num = |kv: &indexmap::IndexMap<String, String>, k: &str| kv.get(k).and_then(|v| crate::ac1::ini::num_of(v)).map(|v| v as f32);
+    let blink = |kv: &indexmap::IndexMap<String, String>| num(kv, "BLINK_SWITCH").filter(|b| *b > 0.0).map(|b| (b, num(kv, "BLINK_HZ").unwrap_or(8.0)));
+    for (si, (sec, kv)) in car.ini("digital_instruments.ini").sections.iter().enumerate() {
+        if sec.starts_with("LED_") {
+            let Some(n) = kv.get("OBJECT_NAME") else { continue };
+            let rpm = num(kv, "RPM_SWITCH").unwrap_or(0.0);
+            if rpm <= 0.0 {
+                continue;
+            }
+            let col = fx::hue(fx::rgb(kv.get("EMISSIVE")));
+            want.push(Want { node: n.to_lowercase(), what: LedKind::Rpm(rpm, blink(kv)), colour: Ok(if col == [0.0; 3] { [1.0, 0.0, 0.0] } else { col }), series: None });
+        } else if sec.starts_with("RPM_SERIE_") {
+            let prefix = kv.get("PREFIX").cloned().unwrap_or_default();
+            let a = kv.get("START_INDEX").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+            let b = kv.get("END_INDEX").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
+            let r0 = num(kv, "RPM_START").unwrap_or(0.0);
+            let r1 = num(kv, "RPM_END").unwrap_or(r0);
+            let n = (b - a + 1).max(0) as usize;
+            for k in 0..n {
+                let rpm = if n > 1 { r0 + (r1 - r0) * k as f32 / (n - 1) as f32 } else { r0 };
+                want.push(Want { node: format!("{}{}", prefix, a + k as i64).to_lowercase(), what: LedKind::Rpm(rpm, blink(kv)), colour: Err(serie_colour(k, n)), series: Some(si) });
+            }
+        } else if sec.starts_with("FUEL_WARNING_") {
+            let Some(n) = kv.get("OBJECT_NAME") else { continue };
+            let col = fx::hue(fx::rgb(kv.get("EMISSIVE")));
+            want.push(Want {
+                node: n.to_lowercase(), what: LedKind::Fuel(num(kv, "FUEL_SWITCH").unwrap_or(5.0)),
+                colour: if col == [0.0; 3] { Err([1.0, 0.6, 0.0]) } else { Ok(col) }, series: None,
+            });
+        }
+    }
+    want
+}
+
+/// The meshes AC1 shows and hides as LEDs, lower case: a mod may keep them
+/// hidden in its kn5 (`geometry::flatten_with`).
+pub fn nodes(car: &Car) -> std::collections::HashSet<String> {
+    wanted(car).into_iter().map(|w| w.node).collect()
+}
+
 pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut Hints) -> LedPlan {
     let mut p = LedPlan::default();
     p.limiter = car.ini("engine.ini").num("ENGINE_DATA", "LIMITER").unwrap_or(7000.0) as f32;
     p.template = files.get(&format!("content\\cars\\{id}\\materials\\INT_LED.material")).and_then(|b| Msg::parse(b).ok());
     let nodes: HashMap<String, bool> = insts.iter().map(|i| (i.node.to_lowercase(), i.cockpit)).collect();
-    let di = car.ini("digital_instruments.ini");
-    let mut want: Vec<(String, LedKind, [f32; 3], Option<usize>)> = Vec::new();
-    for (si, (sec, kv)) in di.sections.iter().enumerate() {
-        if sec.starts_with("LED_") {
-            let Some(n) = kv.get("OBJECT_NAME") else { continue };
-            let rpm = kv.get("RPM_SWITCH").and_then(|v| crate::ac1::ini::num_of(v)).unwrap_or(0.0) as f32;
-            if rpm <= 0.0 {
-                continue;
-            }
-            let blink = kv.get("BLINK_SWITCH").and_then(|v| crate::ac1::ini::num_of(v)).map(|v| v as f32);
-            let hz = kv.get("BLINK_HZ").and_then(|v| crate::ac1::ini::num_of(v)).map(|v| v as f32).unwrap_or(8.0);
-            let col = fx::hue(fx::rgb(kv.get("EMISSIVE")));
-            want.push((n.to_lowercase(), LedKind::Rpm(rpm, blink.filter(|b| *b > 0.0).map(|_| hz)), if col == [0.0; 3] { [1.0, 0.0, 0.0] } else { col }, None));
-        } else if sec.starts_with("RPM_SERIE_") {
-            let prefix = kv.get("PREFIX").cloned().unwrap_or_default();
-            let a = kv.get("START_INDEX").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
-            let b = kv.get("END_INDEX").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
-            let r0 = kv.get("RPM_START").and_then(|v| crate::ac1::ini::num_of(v)).unwrap_or(0.0) as f32;
-            let r1 = kv.get("RPM_END").and_then(|v| crate::ac1::ini::num_of(v)).unwrap_or(r0 as f64) as f32;
-            let n = (b - a + 1).max(0) as usize;
-            for k in 0..n {
-                let rpm = if n > 1 { r0 + (r1 - r0) * k as f32 / (n - 1) as f32 } else { r0 };
-                want.push((format!("{}{}", prefix, a + k as i64).to_lowercase(), LedKind::Rpm(rpm, None), serie_colour(k, n), Some(si)));
-            }
-        } else if sec.starts_with("FUEL_WARNING_") {
-            let Some(n) = kv.get("OBJECT_NAME") else { continue };
-            let l = kv.get("FUEL_SWITCH").and_then(|v| crate::ac1::ini::num_of(v)).unwrap_or(5.0) as f32;
-            want.push((n.to_lowercase(), LedKind::Fuel(l), [1.0, 0.6, 0.0], None));
-        }
-    }
+    let mut want = wanted(car);
     let mut seen = std::collections::HashSet::new();
-    want.retain(|(node, ..)| match nodes.get(node) {
-        Some(true) => seen.insert(node.clone()),
+    want.retain(|w| match nodes.get(&w.node) {
+        Some(true) => seen.insert(w.node.clone()),
         Some(false) => {
-            p.notes.push(format!("leds: {node} is not in the cockpit - left as it is"));
+            p.notes.push(format!("leds: {} is not in the cockpit - left as it is", w.node));
             false
         }
         None => {
-            p.notes.push(format!("leds: {node} is not a mesh of the kn5"));
+            p.notes.push(format!("leds: {} is not a mesh of the kn5", w.node));
             false
         }
     });
-    let slot = slots(&want.iter().map(|w| w.3).collect::<Vec<_>>());
+    let slot = slots(&want.iter().map(|w| w.series).collect::<Vec<_>>());
     if want.len() > MOST {
         p.notes.push(format!("leds: {} LEDs on the game's {MOST}, neighbours of a series together, {} left out", want.len(), slot.iter().filter(|s| s.is_none()).count()));
     }
-    for ((node, what, colour, serie), index) in want.into_iter().zip(slot) {
+    for (w, index) in want.into_iter().zip(slot) {
         let Some(index) = index else { continue };
-        hints.leds.insert(node.clone());
-        hints.groups.insert(node.clone(), format!("led{index}"));
-        p.leds.push(Led { index, node, what, colour, series: serie.is_some() });
+        hints.leds.insert(w.node.clone());
+        hints.groups.insert(w.node.clone(), format!("led{index}"));
+        let painted = w.series.is_some() || matches!(w.what, LedKind::Fuel(_));
+        let (colour, guess) = match w.colour {
+            Ok(c) => (c, false),
+            Err(c) => (c, true),
+        };
+        p.leds.push(Led { index, node: w.node, what: w.what, colour, painted, guess });
     }
     // one light, one rpm: halfway between its first and last segment's
     let mut rpms: BTreeMap<usize, (f32, f32)> = BTreeMap::new();
@@ -187,6 +231,243 @@ pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut H
     p.notes.push(format!("leds: {} LED(s) ({} shift light(s)), limiter {:.0} rpm", p.leds.len(),
         p.leds.iter().filter(|l| matches!(l.what, LedKind::Rpm(..))).count(), p.limiter));
     p
+}
+
+/// How far behind a light the parts it lies over are looked for (metres).
+const LAYERS: f64 = 0.003;
+
+/// The triangles of a mesh in AC1's world.
+fn world_tris(i: &Inst) -> Vec<[[f64; 3]; 3]> {
+    (0..i.mesh.index_count() / 3).map(|t| [0, 1, 2].map(|j| {
+        let q = i.mesh.position(i.mesh.index(t * 3 + j) as usize);
+        frame::xform(&i.world, [q[0] as f64, q[1] as f64, q[2] as f64])
+    })).collect()
+}
+
+fn area(tris: &[[[f64; 3]; 3]]) -> f64 {
+    tris.iter().map(|t| {
+        let e = [1, 2].map(|j| [0, 1, 2].map(|a| t[j][a] - t[0][a]));
+        let n = cross(e[0], e[1]);
+        dot(n, n).sqrt() / 2.0
+    }).sum()
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = dot(a, a).sqrt();
+    (l > 1e-12 && l.is_finite()).then(|| a.map(|x| x / l))
+}
+
+/// A flat part seen from its front: middle, right, up, towards the viewer,
+/// half its width and height, and how deep it is itself.
+struct Pane {
+    c: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    n: [f64; 3],
+    half: [f64; 2],
+    thick: f64,
+}
+
+impl Pane {
+    /// None when it is not flat to 1 mm, or a tenth of its length (a row of
+    /// shift lights over a curved dash).
+    fn of(i: &Inst) -> Option<Pane> {
+        let tris = world_tris(i);
+        let mut n = [0.0; 3];
+        let mut facing = [0.0; 3];
+        let (mut long, mut most) = ([0.0; 3], 0.0);
+        for t in &tris {
+            let e = [0, 1, 2].map(|j| [0, 1, 2].map(|a| t[(j + 1) % 3][a] - t[j][a]));
+            let a = cross(e[0], e[1]);
+            // windings may differ within a mesh: add them up one way
+            let s = if dot(a, n) < 0.0 { -1.0 } else { 1.0 };
+            for k in 0..3 {
+                n[k] += s * a[k];
+            }
+            for d in e {
+                if dot(d, d) > most {
+                    (long, most) = (d, dot(d, d));
+                }
+            }
+        }
+        for v in 0..i.mesh.vertex_count {
+            let d = frame::xdir(&i.world, i.mesh.normal(v).map(|x| x as f64));
+            for k in 0..3 {
+                facing[k] += d[k];
+            }
+        }
+        let mut n = unit(n)?;
+        if dot(n, facing) < 0.0 {
+            n = n.map(|x| -x);
+        }
+        // the longest edge that is a side, not a diagonal, would do as well:
+        // the box below only has to hold the part
+        let x = unit([0, 1, 2].map(|k| long[k] - dot(long, n) * n[k]))?;
+        let y = cross(n, x);
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for p in tris.iter().flatten() {
+            for (k, a) in [x, y, n].iter().enumerate() {
+                lo[k] = lo[k].min(dot(*p, *a));
+                hi[k] = hi[k].max(dot(*p, *a));
+            }
+        }
+        let thick = hi[2] - lo[2];
+        if !(thick < f64::max(0.001, (hi[0] - lo[0]).max(hi[1] - lo[1]) * 0.1)) {
+            return None;
+        }
+        let m = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+        Some(Pane { c: [0, 1, 2].map(|k| x[k] * m[0] + y[k] * m[1] + n[k] * m[2]), x, y, n, half: [(hi[0] - lo[0]) / 2.0, (hi[1] - lo[1]) / 2.0], thick })
+    }
+
+    /// A point as seen from the front: right, up, how far back.
+    fn seen(&self, p: [f64; 3]) -> [f64; 3] {
+        let d = [0, 1, 2].map(|k| p[k] - self.c[k]);
+        [dot(d, self.x), dot(d, self.y), -dot(d, self.n)]
+    }
+
+    /// Some 200 points spread over the part itself (its box may take in the
+    /// neighbours of a slanted segment), as `seen`.
+    fn points(&self, tris: &[[[f64; 3]; 3]]) -> Vec<[f64; 3]> {
+        let n = (200.0 / tris.len().max(1) as f64).sqrt().ceil().max(1.0) as usize;
+        let all: Vec<[f64; 3]> = tris.iter().flat_map(|t| {
+            let q = t.map(|p| self.seen(p));
+            // the middles of its n x n equal parts
+            (0..n).flat_map(move |i| (0..2 * (n - i) - 1).map(move |j| {
+                let up = (j % 2) as f64;
+                let (a, b) = ((i as f64 + (1.0 + up) / 3.0) / n as f64, ((j / 2) as f64 + (1.0 + up) / 3.0) / n as f64);
+                [0, 1, 2].map(|k| q[0][k] + a * (q[1][k] - q[0][k]) + b * (q[2][k] - q[0][k]))
+            }))
+        }).collect();
+        let step = all.len().div_ceil(400).max(1);
+        all.into_iter().step_by(step).collect()
+    }
+
+    /// How deep behind points of the part a mesh lies, for each point it is
+    /// behind of by `least` or more.
+    fn behind(&self, tris: &[[[f64; 3]; 3]], at: &[[f64; 3]], least: f64) -> Vec<Option<f64>> {
+        let mut out = vec![None; at.len()];
+        for t in tris {
+            let q = t.map(|p| self.seen(p));
+            if q.iter().all(|p| p[2] < least - self.thick) || q.iter().all(|p| p[2] > LAYERS + self.thick)
+                || (0..2).any(|k| q.iter().all(|p| p[k] < -self.half[k]) || q.iter().all(|p| p[k] > self.half[k])) {
+                continue;
+            }
+            let area = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
+            if area.abs() < 1e-14 {
+                continue;
+            }
+            for (o, p) in out.iter_mut().zip(at) {
+                let w1 = ((p[0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (p[1] - q[0][1])) / area;
+                let w2 = ((q[1][0] - q[0][0]) * (p[1] - q[0][1]) - (p[0] - q[0][0]) * (q[1][1] - q[0][1])) / area;
+                if w1 < 0.0 || w2 < 0.0 || w1 + w2 > 1.0 {
+                    continue;
+                }
+                let d = q[0][2] + w1 * (q[1][2] - q[0][2]) + w2 * (q[2][2] - q[0][2]) - p[2];
+                if d >= least && d < LAYERS && o.is_none_or(|x| d < x) {
+                    *o = Some(d);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What a light lies over.
+#[derive(Clone, Copy, PartialEq)]
+enum Under {
+    /// a light that comes on before it
+    Light,
+    /// see-through artwork: figures, icons
+    Figures,
+    /// the display's back, a lamp's lens: from behind it nothing is seen
+    Solid,
+}
+
+/// Where a light that covers other parts goes: how far back, given how deep
+/// each part behind it lies at each of the light's points. Between those to
+/// stay in sight and the first solid one. Without room there figures stay
+/// covered, but not an earlier light: the later one goes behind it, seen or
+/// not. None when it covers nothing.
+fn set_back(behind: &[(Under, Vec<Option<f64>>)]) -> Option<f64> {
+    let depths = |u: Under| behind.iter().filter(move |(k, _)| *k == u).flat_map(|(_, d)| d.iter().flatten().copied());
+    let back = depths(Under::Solid).fold(f64::MAX, f64::min);
+    let deepest = depths(Under::Light).chain(depths(Under::Figures).filter(|d| *d < back)).reduce(f64::max)?;
+    Some(if back == f64::MAX || back <= deepest { deepest + 0.0002 } else { (deepest + back) / 2.0 })
+}
+
+/// AC1 hides a warning or a bar that is off; the game leaves it there, dark.
+/// One that lies over other parts of a display goes behind them, or it blots
+/// them out for as long as it is off: the RSS Mercer's "FUEL LEVEL LOW" lies
+/// 0.4 mm over its rev bar. Of two in one place (its green to red shift
+/// lights, and the same ones in blue for the last rpm) the later one does.
+pub fn uncover(insts: &mut [Inst], mats: &[Material], p: &LedPlan) -> Vec<String> {
+    let lights: HashMap<&str, f32> = p.leds.iter().filter(|l| l.painted).map(|l| (l.node.as_str(), match l.what {
+        LedKind::Rpm(r, _) => r,
+        LedKind::Fuel(_) => f32::MAX,
+    })).collect();
+    let turn: Vec<Option<f32>> = insts.iter().map(|i| lights.get(i.node.to_lowercase().as_str()).copied().filter(|_| i.cockpit)).collect();
+    let mut order: Vec<(usize, Pane)> = insts.iter().enumerate()
+        .filter(|(k, _)| turn[*k].is_some())
+        .filter_map(|(k, i)| Pane::of(i).map(|q| (k, q))).collect();
+    // the ones farthest back first: they keep their order
+    order.sort_by(|(a, p), (b, q)| dot(p.c, p.n).total_cmp(&dot(q.c, q.n)).then(a.cmp(b)));
+    let mut moved: Vec<(String, f64)> = Vec::new();
+    for (k, pane) in order {
+        let own = world_tris(&insts[k]);
+        let (at, size) = (pane.points(&own), area(&own));
+        let reach = pane.half[0].hypot(pane.half[1]) + LAYERS;
+        let behind: Vec<(Under, Vec<Option<f64>>)> = insts.iter().enumerate().filter(|(j, i)| *j != k && i.cockpit).filter_map(|(j, i)| {
+            // most of a cockpit is nowhere near it
+            let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+            for v in 0..i.mesh.vertex_count {
+                let q = i.mesh.position(v);
+                let q = frame::xform(&i.world, [q[0] as f64, q[1] as f64, q[2] as f64]);
+                for a in 0..3 {
+                    lo[a] = lo[a].min(q[a]);
+                    hi[a] = hi[a].max(q[a]);
+                }
+            }
+            if (0..3).any(|a| hi[a] < pane.c[a] - reach || lo[a] > pane.c[a] + reach) {
+                return None;
+            }
+            let (under, least) = match (turn[j], turn[k]) {
+                // a later light sees to itself
+                (Some(a), Some(b)) if a > b => return None,
+                (Some(a), Some(b)) if a < b => (Under::Light, -2e-5),
+                (Some(_), _) => (Under::Light, 1e-5),
+                _ => match mats.get(i.material) {
+                    // clear glass has nothing to show
+                    Some(m) if m.shader.to_lowercase().contains("glass") || m.name.to_lowercase().contains("glass") => return None,
+                    Some(m) if m.blend_mode == 1 || m.alpha_tested => (Under::Figures, 1e-5),
+                    _ => (Under::Solid, 1e-5),
+                },
+            };
+            let tris = world_tris(i);
+            let d = pane.behind(&tris, &at, least);
+            let over = d.iter().flatten().count() as f64 / at.len().max(1) as f64 * size;
+            // the edges of neighbours in a row may overlap (the Volvo FH's)
+            let covered = if under == Under::Light { over > 0.5 * area(&tris) } else { over > 0.0 };
+            covered.then_some((under, d))
+        }).collect();
+        if let Some(d) = set_back(&behind) {
+            let t = frame::translation(pane.n.map(|x| -x * d));
+            insts[k].world = frame::mul(&insts[k].world, &t);
+            moved.push((insts[k].node.clone(), d));
+        }
+    }
+    if moved.is_empty() {
+        return Vec::new();
+    }
+    vec![format!("leds: behind the display parts they lie over, as AC1 hides them while off: {}",
+        moved.iter().map(|(n, d)| format!("{n} ({:.2} mm)", d * 1000.0)).collect::<Vec<_>>().join(", "))]
 }
 
 fn instance(led: usize, value: f32, colour: [f32; 3], blink: Option<f32>, intensity: f32) -> Msg {
@@ -213,19 +494,43 @@ fn instance(led: usize, value: f32, colour: [f32; 3], blink: Option<f32>, intens
     m
 }
 
-/// The `.carledsystem` from the donor's: every group emptied, ours filled.
-pub fn led_system(tmpl: &Msg, p: &LedPlan) -> Msg {
+/// The rpm from which the game goes by its limiter list alone: the engine's
+/// limiter, or where the mod's lights start to blink (once the last blinking
+/// one is on). The lights left come on with it, so it waits until they are
+/// less than a tenth early.
+fn limiter_rpm(p: &LedPlan) -> f32 {
     let lim = p.limiter.max(1000.0);
+    let (mut from, mut last) = (f32::MAX, 0.0f32);
+    for l in &p.leds {
+        if let LedKind::Rpm(r, blink) = l.what {
+            last = last.max(r.min(lim) * 0.9);
+            if let Some((b, _)) = blink {
+                from = from.min(b);
+                last = last.max(r);
+            }
+        }
+    }
+    if from == f32::MAX { lim } else { from.max(last).min(lim) }
+}
+
+/// The `.carledsystem` from the donor's: every group emptied, ours filled.
+///
+/// Above `engine_limiter_rpm` the game reads the limiter list and no longer
+/// the rpm one, every entry of it on (AssettoCorsaEVO.exe, 20 Dec 2026), and
+/// a stock car has each of its rpm lights in both. Ours had only blinking
+/// ones there: a rev bar would go dark at the limiter. One missing there
+/// that comes on later never does (the last of the Volvo FH's).
+pub fn led_system(tmpl: &Msg, p: &LedPlan) -> Msg {
+    let lim = limiter_rpm(p);
     let mut groups: BTreeMap<u32, Vec<Msg>> = BTreeMap::new();
     let mut done = std::collections::HashSet::new();
     for l in p.leds.iter().filter(|l| done.insert(l.index)) {
         match l.what {
             LedKind::Rpm(r, blink) => {
-                // never past the limiter
-                groups.entry(1).or_default().push(instance(l.index, r.min(lim * 0.995), l.colour, None, 1.0));
-                if let Some(hz) = blink {
-                    groups.entry(3).or_default().push(instance(l.index, 0.0, l.colour, Some(0.5 / hz.max(1.0)), 1.0));
-                }
+                // never past the engine's limiter
+                let r = r.min(p.limiter.max(1000.0) * 0.995);
+                groups.entry(1).or_default().push(instance(l.index, r, l.colour, None, 1.0));
+                groups.entry(3).or_default().push(instance(l.index, r, l.colour, blink.map(|(_, hz)| 0.5 / hz.max(1.0)), 1.0));
             }
             LedKind::Fuel(lt) => groups.entry(4).or_default().push(instance(l.index, lt, l.colour, None, 0.5)),
         }
@@ -268,6 +573,32 @@ pub fn led_system(tmpl: &Msg, p: &LedPlan) -> Msg {
     out
 }
 
+/// The inputs an LED material needs for the game to switch it: `LedMask`
+/// (the number the shader finds the mask by) and `Led01`..`Led26` (each
+/// light's brightness, 0 until the game sets it). A mask without its input is
+/// none at all to the shader, which then shows the part lit as painted, for
+/// good. Our template has the old form 8 of 158 stock LED materials have,
+/// with neither: no converted LED ever went out (the RSS Mercer's "FUEL LEVEL
+/// LOW" glowing with 50 litres on board, 30 Dec 2026).
+fn switchable(m: &mut Msg) {
+    let has = |m: &Msg, n: &str| m.subs(4).iter().any(|p| p.str(1).as_deref() == Some(n));
+    if !has(m, "LedMask") {
+        set_prop(m, "LedMask", &[]);
+    }
+    for k in 1..=MOST {
+        let n = format!("Led{k:02}");
+        if !has(m, &n) {
+            // as stock writes it: a 0 that is there
+            let (mut p, mut v) = (Msg::default(), Msg::default());
+            v.set_f32(1, 0.0);
+            p.set_str(1, &n);
+            p.set(2, Val::Msg(v));
+            m.push(4, Val::Msg(p));
+        }
+        set_prop(m, &format!("ColorLed{k:02}"), &[1.0, 1.0, 1.0, 0.0]);
+    }
+}
+
 /// After the body: LED materials (VehicleLed, one uniform LedMask each),
 /// the LED system, the actor's LED batches.
 pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedPlan, written: &[(String, Kind, usize, bool, String)]) -> Result<Vec<String>> {
@@ -292,8 +623,8 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
                 look.add(&crate::car::panes::look(&insts[*ii], img));
             }
         }
-        // a series painted in colours of its own shows those
-        if led.series && look.chroma() > 0.2 {
+        // one painted in colours of its own shows those
+        if led.guess && look.chroma() > 0.2 {
             for l in lp.leds.iter_mut().filter(|l| l.index == led.index) {
                 l.colour = [1.0; 3];
             }
@@ -311,9 +642,13 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
                 if let (Some((g, _)), true) = (&light, get_prop(&generic, "Base_HasOpacityMap", 1).is_some_and(|v| v[0] > 0.5)) {
                     set_slot(&mut m, "Base_BaseColorMap", g);
                 }
-                // a bar drawn on a digital display: AC1 hides what is not
-                // lit, and a display is no brighter than its dials
-                if led.series && crate::car::lights::is_screen(&s.name, t) {
+                // AC1 hides a bar or a warning while it is off: dark here,
+                // or its green to red paint would look lit by day
+                if led.painted {
+                    set_prop(&mut m, "Base_Basecolor", &[0.05, 0.05, 0.05, 0.0]);
+                }
+                // on a digital display black, and no brighter than its dials
+                if led.painted && crate::car::lights::is_screen(&s.name, t) {
                     set_prop(&mut m, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
                     let k = crate::car::lights::dial_strength(materials::SCREEN_LIGHT, look.glow() as f32).max(0.2);
                     set_prop(&mut m, "Base_EmissiveIntensity", &[k]);
@@ -336,9 +671,7 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
         let mp = format!("{base}\\texture\\leds\\led_mask_{:02}.texture", led.index + 1);
         fx::uniform_texture(files, &mp, [v, v, v, 255], false);
         set_slot(&mut m, "LedMask", &mp);
-        for k in 1..=26 {
-            set_prop(&mut m, &format!("ColorLed{k:02}"), &[1.0, 1.0, 1.0, 0.0]);
-        }
+        switchable(&mut m);
         files.put(mat, m.encode());
         batches.push(s.name.clone());
     }
@@ -361,7 +694,7 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
     }
     files.put(&ap, actor.encode());
     notes.push(format!("leds: {} LED material(s), LED system with {} rule(s), limiter {:.0}", batches.len(),
-        lp.leds.iter().map(|l| if matches!(l.what, LedKind::Rpm(_, Some(_))) { 2 } else { 1 }).sum::<usize>(), lp.limiter));
+        [1, 3, 4].iter().filter_map(|n| led_system(&tmpl, &lp).sub(*n)).map(|g| g.subs(1).len()).sum::<usize>(), limiter_rpm(&lp)));
     Ok(notes)
 }
 
@@ -413,10 +746,104 @@ mod tests {
 
     #[test]
     fn shift_lights_stay_below_the_limiter() {
-        let p = LedPlan { limiter: 7000.0, leds: vec![Led { index: 0, node: "a".into(), what: LedKind::Rpm(7500.0, Some(8.0)), colour: [1.0, 0.0, 0.0], series: false }], ..Default::default() };
+        let p = LedPlan { limiter: 7000.0, leds: vec![Led { index: 0, node: "a".into(), what: LedKind::Rpm(7500.0, Some((7200.0, 8.0))), colour: [1.0, 0.0, 0.0], painted: false, guess: false }], ..Default::default() };
         let m = led_system(&Msg::default(), &p);
         let r = m.sub(1).unwrap().subs(1)[0].f32(2).unwrap();
         assert!(r < 7000.0);
         assert_eq!(m.sub(3).unwrap().subs(1).len(), 1);
+    }
+
+    fn rev(index: usize, rpm: f32, blink: Option<(f32, f32)>) -> Led {
+        Led { index, node: format!("l{index}"), what: LedKind::Rpm(rpm, blink), colour: [1.0; 3], painted: true, guess: true }
+    }
+
+    #[test]
+    fn a_rev_bar_stays_lit_at_the_limiter() {
+        // nothing blinks: every light in both lists, steady
+        let p = LedPlan { limiter: 7000.0, leds: (0..5).map(|i| rev(i, 5000.0 + 400.0 * i as f32, None)).collect(), ..Default::default() };
+        let m = led_system(&Msg::default(), &p);
+        let (rpm, lim) = (m.sub(1).unwrap().subs(1), m.sub(3).unwrap().subs(1));
+        assert_eq!((rpm.len(), lim.len()), (5, 5));
+        assert!(lim.iter().all(|i| i.f32(8).is_none()));
+        assert_eq!(m.varint(33), Some(7000));
+        // the Mercer's: they blink from 6950 on, its bar beside them does not
+        let mut leds: Vec<Led> = (0..5).map(|i| rev(i, 6400.0 + 100.0 * i as f32, Some((6950.0, 5.0)))).collect();
+        leds.extend([rev(5, 6950.0, Some((6950.0, 5.0))), rev(6, 3000.0, None), rev(7, 7400.0, None)]);
+        let m = led_system(&Msg::default(), &LedPlan { limiter: 7500.0, leds, ..Default::default() });
+        assert_eq!(m.varint(33), Some(6950));
+        let lim = m.sub(3).unwrap().subs(1);
+        // the one for 7400 too, a little early: left out it would never be on
+        assert_eq!(lim.iter().map(|i| i.varint(1).unwrap_or(0)).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(lim[0].f32(8), Some(0.1));
+        assert_eq!(lim[6].f32(8), None);
+        // a blink far below the end of the bar waits for it
+        let at = |blink: f32, top: f32| limiter_rpm(&LedPlan { limiter: 9000.0, leds: vec![rev(0, blink, Some((blink, 5.0))), rev(1, top, None)], ..Default::default() });
+        assert_eq!((at(3400.0, 3600.0), at(5000.0, 8000.0), at(5000.0, 12000.0)), (3400.0, 7200.0, 8100.0));
+    }
+
+    #[test]
+    fn short_series_keep_a_light_each() {
+        // the Mercer's: a fuel light, 5 shift lights, a blue one, 80 segments
+        let mut w = vec![None];
+        w.extend(vec![Some(1); 5]);
+        w.push(Some(2));
+        w.extend(vec![Some(3); 80]);
+        let s = slots(&w);
+        assert!(s.iter().all(|x| x.is_some_and(|x| x < MOST)));
+        let of = |r: std::ops::Range<usize>| s[r].iter().flatten().collect::<HashSet<_>>().len();
+        assert_eq!((of(0..1), of(1..6), of(6..7), of(7..87), of(0..87)), (1, 5, 1, 19, 26));
+    }
+
+    #[test]
+    fn an_led_material_has_every_switch() {
+        let mut m = Msg::default();
+        switchable(&mut m);
+        let names: Vec<String> = m.subs(4).iter().filter_map(|p| p.str(1)).collect();
+        assert_eq!(names.len(), 53);
+        assert!(names.contains(&"LedMask".to_string()) && names.contains(&"Led01".to_string()) && names.contains(&"ColorLed26".to_string()));
+        // byte for byte a stock material's (ks_mazda_mx5_nd_cup int_led)
+        let led01 = m.subs(4).into_iter().find(|p| p.str(1).as_deref() == Some("Led01")).unwrap();
+        assert_eq!(led01.encode(), b"\x0a\x05Led01\x12\x05\x0d\x00\x00\x00\x00");
+        let mask = m.subs(4).into_iter().find(|p| p.str(1).as_deref() == Some("LedMask")).unwrap();
+        assert_eq!(mask.encode(), b"\x0a\x07LedMask\x12\x00");
+        // and once only
+        switchable(&mut m);
+        assert_eq!(m.subs(4).len(), 53);
+    }
+
+    #[test]
+    fn a_dark_light_goes_behind_what_it_covers() {
+        use Under::*;
+        let some = |u: Under, d: f64, n: usize| (u, (0..20).map(|i| (i < n).then_some(d)).collect::<Vec<_>>());
+        // a bar 0.4 mm behind it in places, the display's back 0.9 mm behind
+        let d = set_back(&[some(Light, 0.0004, 6), some(Solid, 0.0009, 20)]).unwrap();
+        assert!((d - 0.00065).abs() < 1e-9);
+        // only the back, a lens under part of it, or nothing: it stays
+        assert!(set_back(&[some(Solid, 0.0009, 20)]).is_none());
+        assert!(set_back(&[some(Solid, 0.0009, 5)]).is_none());
+        assert!(set_back(&[]).is_none());
+        // in one place with an earlier light, no back to stop at
+        assert!((set_back(&[some(Light, 0.0, 10)]).unwrap() - 0.0002).abs() < 1e-9);
+        // figures behind the back are not covered by it
+        assert!(set_back(&[some(Solid, 0.0009, 20), some(Figures, 0.002, 5)]).is_none());
+        // the same shift lights again in blue, a lens close under them: behind them all the same
+        assert!((set_back(&[some(Light, 0.0003, 10), some(Solid, 0.0002, 20)]).unwrap() - 0.0005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_slanted_segment_does_not_cover_its_neighbour() {
+        let pane = Pane { c: [0.0; 3], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], n: [0.0, 0.0, 1.0], half: [0.004, 0.005], thick: 0.0 };
+        // two slanted segments side by side, 0.1 mm apart
+        let seg = |x: f64, z: f64| {
+            let (a, b, c, d) = ([x - 0.004, -0.005, z], [x + 0.0009, -0.005, z], [x + 0.004, 0.005, z], [x - 0.0009, 0.005, z]);
+            [[a, b, c], [a, c, d]]
+        };
+        let at = pane.points(&seg(0.0, 0.0));
+        assert!(at.len() >= 200 && at.iter().all(|p| p[2] == 0.0 && p[0].abs() <= 0.004 && p[1].abs() <= 0.005));
+        let hits = |t: &[[[f64; 3]; 3]]| pane.behind(t, &at, -2e-5).iter().flatten().count();
+        assert_eq!(hits(&seg(0.005, 0.0)), 0);
+        // the same outline 0.4 mm behind it: all of it
+        assert_eq!(hits(&seg(0.0, -0.0004)), at.len());
+        assert!(pane.behind(&seg(0.0, -0.0004), &at, 1e-5).iter().all(|d| (d.unwrap() - 0.0004).abs() < 1e-9));
     }
 }

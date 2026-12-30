@@ -40,6 +40,7 @@ pub mod limits;
 pub mod rigcheck;
 pub mod camcheck;
 pub mod carpaths;
+pub mod ledcheck;
 pub mod decl;
 pub mod lines;
 
@@ -539,6 +540,10 @@ pub fn car(kspkg: &Path, game: &Game) -> Result<Report> {
         let get = |p: &str| low.get(&p.to_lowercase()).map(|v| (*v).clone()).or_else(|| game.read(p));
         let own: Vec<String> = files.keys().cloned().collect();
         batches::check(&id, &own, &get, &mut r);
+    }
+    // dash lights the game can switch (ledcheck)
+    for e in ledcheck::check(&files) {
+        r.err(e);
     }
     // rig: needles, car / driver clips, tyres at rest, wheel-carried bones
     let rig = crate::validate::rigcheck::check(&files, &id);

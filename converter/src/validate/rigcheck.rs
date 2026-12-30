@@ -221,9 +221,11 @@ pub fn check(files: &BTreeMap<String, Vec<u8>>, id: &str) -> Found {
                 f.warnings.push(format!("LED system has {rules} rule group(s) but the car has no INT_LED material (a donor template?)"));
             }
             if let (Some(lim), Some(r)) = (ls.varint(33), ls.sub(1)) {
-                let top = r.subs(1).iter().filter_map(|e| e.f32(2)).fold(0f32, f32::max);
-                if top > lim as f32 * 1.05 {
-                    f.warnings.push(format!("shift lights run to {top:.0} rpm, past the LED limiter {lim}"));
+                // above the limiter rpm only the limiter list counts, all of it on
+                let there: Vec<u64> = ls.sub(3).map(|g| g.subs(1).iter().map(|e| e.varint(1).unwrap_or(0)).collect()).unwrap_or_default();
+                let never = r.subs(1).iter().filter(|e| e.f32(2).unwrap_or(0.0) >= lim as f32 && !there.contains(&e.varint(1).unwrap_or(0))).count();
+                if never > 0 {
+                    f.warnings.push(format!("{never} shift light(s) past the LED limiter {lim} rpm never come on: not in its list"));
                 }
             }
         }
