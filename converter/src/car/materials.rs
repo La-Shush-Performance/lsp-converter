@@ -540,6 +540,40 @@ pub fn reflective_metal(m: &Material, metal: f32) -> Option<f32> {
     }
 }
 
+/// The strength of a lit screen (ours): stock ones give off 0.29 (int_lcd,
+/// RX-7 FD) to 0.54 (X-Bow GT2) over their face.
+pub const SCREEN_LIGHT: f32 = 0.5;
+
+/// Linear brightness under which a lit picture gives off nothing, and over
+/// which it gives off all of itself.
+const GLOW_FLOOR: (f32, f32) = (0.008, 0.08);
+
+/// What a lit part gives off, from its AC1 picture: black where the picture
+/// is nearly black, and fading to black at the edge of a shape cut by alpha.
+///
+/// At night the game's exposure shows a light of strength 1 about 60 times
+/// over white (La Shush Street, 30 Dec 2026: the "Vehicle" screen's 4, 6, 16
+/// background came out bright blue, and BC1 noise of 2, 0, 2 round the RS
+/// logo as purple blocks). Stock light maps are black where nothing is lit:
+/// 0.4 % of their texels (median of 127, `examples/litlevel.rs`) lie between
+/// black and 5 % grey, against 30..78 % of an AC1 picture's. The colour under
+/// a transparent texel is anything (white and yellow blocks behind the
+/// Street's dial numbers), so the cut edges glowed at full strength, as steps.
+pub fn glow_image(img: &Image, cut: Option<f32>) -> Image {
+    let step = |a: f32, b: f32, v: f32| { let t = ((v - a) / (b - a).max(1e-6)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+    let lut: Vec<f32> = (0..256).map(|i| srgb_lin(i as f32 / 255.0)).collect();
+    let px = img.px.chunks_exact(4).flat_map(|c| {
+        let v = [lut[c[0] as usize], lut[c[1] as usize], lut[c[2] as usize]];
+        let mut f = step(GLOW_FLOOR.0, GLOW_FLOOR.1, v[0].max(v[1]).max(v[2]));
+        if let Some(cut) = cut {
+            f *= step(cut, 1.0, c[3] as f32 / 255.0).powi(2);
+        }
+        let o = v.map(|x| (lin_srgb(x * f) * 255.0 + 0.5) as u8);
+        [o[0], o[1], o[2], 255]
+    }).collect();
+    Image { w: img.w, h: img.h, px }
+}
+
 // ------------------------------------------------------------ textures --
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -559,6 +593,9 @@ pub enum Role {
     /// (the window's glass coverage, 0.27 on the Momentum Ice) into its
     /// opacity, drawn as a screen-door dither. BC7 for the print's edges
     Print,
+    /// what a lit part gives off (`glow_image`), with the alpha its shape is
+    /// cut at x 1000 (0: not cut)
+    Glow(u32),
     /// a grey mask: the brightest channel, scaled so the mask peaks at 1
     /// (AC1's coloured brake-glow map -> the stock white glow mask)
     Mask,
@@ -1171,6 +1208,12 @@ impl<'a> Tex<'a> {
                 let p = self.unique_path(&dir, &format!("{stem}_print"));
                 Some(self.put(files, &p, &a, Fmt::Bc7, true, &src, true))
             }
+            Role::Glow(cut) => {
+                let img = texture::resize_to(&img, self.cap(true, own), true);
+                let a = glow_image(&img, (cut > 0).then_some(cut as f32 / 1000.0));
+                let p = self.unique_path(&dir, &format!("{stem}_glow"));
+                Some(self.put(files, &p, &a, Fmt::Bc7, true, &src, true))
+            }
             Role::Normal => {
                 if is_flat_normal(&img) {
                     None
@@ -1618,13 +1661,16 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
         Kind::Emissive => {
             // emi_refmat: int_elec_blanking, already UberVehicleInteriorMaterial
             let mut e = t.emissive.clone();
-            if let Some(p) = tex.get(files, &diffuse, Role::Color, skin) {
+            let cut = if m.alpha_tested { prop(m, "ksAlphaRef").unwrap_or(0.0).max(0.2) } else { 0.2 };
+            let shaped = (m.blend_mode == 1 || m.alpha_tested) && tex.image(&diffuse, skin.map(|s| s.1)).is_some_and(|(img, _, _)| mean(&img)[3] < 0.98);
+            // its picture is its light
+            if let Some(p) = tex.get(files, &diffuse, Role::Glow(if shaped { (cut * 1000.0) as u32 } else { 0 }), skin) {
                 set_slot(&mut e, "Base_BaseColorMap", &p);
             }
             let em = m.prop("ksEmissive").map(|p| p.v3[0].max(p.v3[1]).max(p.v3[2])).unwrap_or(1.0);
-            // never over 1: no stock interior light is (129 materials), and at 4
-            // a dash display bloomed at night
-            setp(&mut e, "Base_EmissiveIntensity", &[em.clamp(0.2, 1.0)]);
+            // held to a stock screen's: at 4 a dash display bloomed at night, at 1
+            // its colours washed out to white
+            setp(&mut e, "Base_EmissiveIntensity", &[em.clamp(0.2, SCREEN_LIGHT)]);
             // RULE: a blended or alpha-tested AC1 screen part keeps its alpha
             // as a cut-out, as `generic` does for every other kind. This
             // branch had none, so rss_gtm_mercer_v8's Display_Icon (blend 1:
@@ -1632,16 +1678,12 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
             // drew each icon as a solid rectangle over the dash display,
             // where its twin DISPLAY_ICON_2 on the same texture cut out
             // (21 Nov 2026, "wrong parts" in the interior)
-            if m.blend_mode == 1 || m.alpha_tested {
-                let a = tex.image(&diffuse, skin.map(|s| s.1)).map(|(img, _, _)| mean(&img)[3]).unwrap_or(1.0);
-                if a < 0.98 {
-                    if let Some(ap) = tex.get(files, &diffuse, Role::Alpha, skin) {
-                        set_slot(&mut e, "Base_OpacityMap", &ap);
-                        setp(&mut e, "Base_HasOpacityMap", &[1.0]);
-                        setp(&mut e, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
-                        let cut = if m.alpha_tested { prop(m, "ksAlphaRef").unwrap_or(0.0).max(0.2) } else { 0.2 };
-                        set_blend(&mut e, 2, cut);
-                    }
+            if shaped {
+                if let Some(ap) = tex.get(files, &diffuse, Role::Alpha, skin) {
+                    set_slot(&mut e, "Base_OpacityMap", &ap);
+                    setp(&mut e, "Base_HasOpacityMap", &[1.0]);
+                    setp(&mut e, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
+                    set_blend(&mut e, 2, cut);
                 }
             }
             e
@@ -1943,6 +1985,21 @@ fn ac1_name(name: &str, from_skin: bool, skin: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_map_is_black_where_nothing_is_lit() {
+        let px = |c: [u8; 4], cut| { let g = glow_image(&Image { w: 1, h: 1, px: c.to_vec() }, cut); [g.px[0], g.px[1], g.px[2], g.px[3]] };
+        // the Street's blue screen and the noise round its RS logo
+        assert_eq!(px([4, 6, 16, 255], None), [0, 0, 0, 255]);
+        assert_eq!(px([2, 0, 2, 255], None), [0, 0, 0, 255]);
+        // what is lit keeps its colour
+        assert_eq!(px([255, 255, 255, 255], None), [255, 255, 255, 255]);
+        assert_eq!(px([120, 20, 20, 255], None), [120, 20, 20, 255]);
+        // a dial number: all of it inside, nothing at its cut edge or outside
+        assert_eq!(px([255, 255, 255, 255], Some(0.2)), [255, 255, 255, 255]);
+        assert_eq!(px([255, 200, 0, 0], Some(0.2)), [0, 0, 0, 255]);
+        assert!(px([255, 255, 255, 90], Some(0.2))[0] < 40);
+    }
 
     #[test]
     fn roughness_law() {

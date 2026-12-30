@@ -17,7 +17,8 @@
 //!
 //! - `[LED_n]` OBJECT_NAME / RPM_SWITCH / EMISSIVE / BLINK_SWITCH / BLINK_HZ;
 //! - `[RPM_SERIE_n]` PREFIX + START_INDEX..END_INDEX meshes spread over
-//!   RPM_START..RPM_END;
+//!   RPM_START..RPM_END, shown as they are painted (no colour is declared);
+//!   a car with more than the game's 26 LEDs shares them out (`slots`);
 //! - `[FUEL_WARNING_n]` OBJECT_NAME / FUEL_SWITCH (litres; on below it).
 //!
 //! The limiter field is the car's own (engine.ini LIMITER), no shift light
@@ -32,9 +33,9 @@ use crate::ac1::car::Car;
 use crate::car::body::Plan;
 use crate::car::fx;
 use crate::car::geometry::Inst;
-use crate::car::materials::{Hints, Kind};
+use crate::car::materials::{self, Hints, Kind};
 use crate::files::Files;
-use crate::io::material::{get_slot, set_prop, set_slot};
+use crate::io::material::{get_prop, get_slot, set_prop, set_slot};
 use crate::io::pb::{Field, Msg, Val};
 
 #[derive(Clone, Debug)]
@@ -44,6 +45,49 @@ pub struct Led {
     pub node: String,
     pub what: LedKind,
     pub colour: [f32; 3],
+    /// of an `[RPM_SERIE_n]`: ours is only a guess at its colour
+    pub series: bool,
+}
+
+/// The LedLights the game has.
+const MOST: usize = 26;
+
+/// The LedLight of each wanted LED (`series[i]`: the series it is of), None
+/// when there is none left. Over 26, a series shares the lights its length
+/// earns, neighbours on one light: the RSS Mercer's rev bar is 80 segments,
+/// of which 26 became LEDs and 54 stayed lit for good, a red and white bar
+/// glaring over the display (30 Dec 2026).
+fn slots(series: &[Option<usize>]) -> Vec<Option<usize>> {
+    if series.len() <= MOST {
+        return (0..series.len()).map(Some).collect();
+    }
+    let mut len: BTreeMap<usize, usize> = BTreeMap::new();
+    for s in series.iter().flatten() {
+        *len.entry(*s).or_default() += 1;
+    }
+    let long: usize = len.values().sum();
+    let single = (series.len() - long).min(MOST.saturating_sub(len.len()));
+    let free = MOST - single;
+    let mut next = single;
+    // series -> (its first light, how many)
+    let share: BTreeMap<usize, (usize, usize)> = len.iter().map(|(s, n)| {
+        let k = (free * n / long.max(1)).clamp(1, *n);
+        next += k;
+        (*s, (next - k, k))
+    }).collect();
+    let (mut alone, mut at) = (0, BTreeMap::<usize, usize>::new());
+    series.iter().map(|s| match s {
+        None => {
+            alone += 1;
+            (alone <= single).then_some(alone - 1)
+        }
+        Some(s) => {
+            let i = at.entry(*s).or_default();
+            *i += 1;
+            let (first, k) = share[s];
+            Some(first + (*i - 1) * k / len[s]).filter(|x| *x < MOST)
+        }
+    }).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -76,8 +120,8 @@ pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut H
     p.template = files.get(&format!("content\\cars\\{id}\\materials\\INT_LED.material")).and_then(|b| Msg::parse(b).ok());
     let nodes: HashMap<String, bool> = insts.iter().map(|i| (i.node.to_lowercase(), i.cockpit)).collect();
     let di = car.ini("digital_instruments.ini");
-    let mut want: Vec<(String, LedKind, [f32; 3])> = Vec::new();
-    for (sec, kv) in di.sections.iter() {
+    let mut want: Vec<(String, LedKind, [f32; 3], Option<usize>)> = Vec::new();
+    for (si, (sec, kv)) in di.sections.iter().enumerate() {
         if sec.starts_with("LED_") {
             let Some(n) = kv.get("OBJECT_NAME") else { continue };
             let rpm = kv.get("RPM_SWITCH").and_then(|v| crate::ac1::ini::num_of(v)).unwrap_or(0.0) as f32;
@@ -87,7 +131,7 @@ pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut H
             let blink = kv.get("BLINK_SWITCH").and_then(|v| crate::ac1::ini::num_of(v)).map(|v| v as f32);
             let hz = kv.get("BLINK_HZ").and_then(|v| crate::ac1::ini::num_of(v)).map(|v| v as f32).unwrap_or(8.0);
             let col = fx::hue(fx::rgb(kv.get("EMISSIVE")));
-            want.push((n.to_lowercase(), LedKind::Rpm(rpm, blink.filter(|b| *b > 0.0).map(|_| hz)), if col == [0.0; 3] { [1.0, 0.0, 0.0] } else { col }));
+            want.push((n.to_lowercase(), LedKind::Rpm(rpm, blink.filter(|b| *b > 0.0).map(|_| hz)), if col == [0.0; 3] { [1.0, 0.0, 0.0] } else { col }, None));
         } else if sec.starts_with("RPM_SERIE_") {
             let prefix = kv.get("PREFIX").cloned().unwrap_or_default();
             let a = kv.get("START_INDEX").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
@@ -97,37 +141,48 @@ pub fn prepare(car: &Car, insts: &[Inst], files: &Files, id: &str, hints: &mut H
             let n = (b - a + 1).max(0) as usize;
             for k in 0..n {
                 let rpm = if n > 1 { r0 + (r1 - r0) * k as f32 / (n - 1) as f32 } else { r0 };
-                want.push((format!("{}{}", prefix, a + k as i64).to_lowercase(), LedKind::Rpm(rpm, None), serie_colour(k, n)));
+                want.push((format!("{}{}", prefix, a + k as i64).to_lowercase(), LedKind::Rpm(rpm, None), serie_colour(k, n), Some(si)));
             }
         } else if sec.starts_with("FUEL_WARNING_") {
             let Some(n) = kv.get("OBJECT_NAME") else { continue };
             let l = kv.get("FUEL_SWITCH").and_then(|v| crate::ac1::ini::num_of(v)).unwrap_or(5.0) as f32;
-            want.push((n.to_lowercase(), LedKind::Fuel(l), [1.0, 0.6, 0.0]));
+            want.push((n.to_lowercase(), LedKind::Fuel(l), [1.0, 0.6, 0.0], None));
         }
     }
-    for (node, what, colour) in want {
-        match nodes.get(&node) {
-            Some(true) => {}
-            Some(false) => {
-                p.notes.push(format!("leds: {node} is not in the cockpit - left as it is"));
-                continue;
-            }
-            None => {
-                p.notes.push(format!("leds: {node} is not a mesh of the kn5"));
-                continue;
-            }
+    let mut seen = std::collections::HashSet::new();
+    want.retain(|(node, ..)| match nodes.get(node) {
+        Some(true) => seen.insert(node.clone()),
+        Some(false) => {
+            p.notes.push(format!("leds: {node} is not in the cockpit - left as it is"));
+            false
         }
-        if p.leds.iter().any(|l| l.node == node) {
-            continue;
+        None => {
+            p.notes.push(format!("leds: {node} is not a mesh of the kn5"));
+            false
         }
-        if p.leds.len() >= 26 {
-            p.notes.push("leds: more than 26 LEDs - the rest left out".into());
-            break;
-        }
-        let index = p.leds.len();
+    });
+    let slot = slots(&want.iter().map(|w| w.3).collect::<Vec<_>>());
+    if want.len() > MOST {
+        p.notes.push(format!("leds: {} LEDs on the game's {MOST}, neighbours of a series together, {} left out", want.len(), slot.iter().filter(|s| s.is_none()).count()));
+    }
+    for ((node, what, colour, serie), index) in want.into_iter().zip(slot) {
+        let Some(index) = index else { continue };
         hints.leds.insert(node.clone());
         hints.groups.insert(node.clone(), format!("led{index}"));
-        p.leds.push(Led { index, node, what, colour });
+        p.leds.push(Led { index, node, what, colour, series: serie.is_some() });
+    }
+    // one light, one rpm: halfway between its first and last segment's
+    let mut rpms: BTreeMap<usize, (f32, f32)> = BTreeMap::new();
+    for l in &p.leds {
+        if let LedKind::Rpm(r, _) = l.what {
+            let e = rpms.entry(l.index).or_insert((r, r));
+            *e = (e.0.min(r), e.1.max(r));
+        }
+    }
+    for l in p.leds.iter_mut() {
+        if let (LedKind::Rpm(r, _), Some((a, b))) = (&mut l.what, rpms.get(&l.index)) {
+            *r = (a + b) / 2.0;
+        }
     }
     p.notes.push(format!("leds: {} LED(s) ({} shift light(s)), limiter {:.0} rpm", p.leds.len(),
         p.leds.iter().filter(|l| matches!(l.what, LedKind::Rpm(..))).count(), p.limiter));
@@ -162,7 +217,8 @@ fn instance(led: usize, value: f32, colour: [f32; 3], blink: Option<f32>, intens
 pub fn led_system(tmpl: &Msg, p: &LedPlan) -> Msg {
     let lim = p.limiter.max(1000.0);
     let mut groups: BTreeMap<u32, Vec<Msg>> = BTreeMap::new();
-    for l in &p.leds {
+    let mut done = std::collections::HashSet::new();
+    for l in p.leds.iter().filter(|l| done.insert(l.index)) {
         match l.what {
             LedKind::Rpm(r, blink) => {
                 // never past the limiter
@@ -218,8 +274,9 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
     let base = format!("content\\cars\\{id}");
     let mut notes = Vec::new();
     let mut batches = Vec::new();
+    let mut lp = LedPlan { leds: lp.leds.clone(), limiter: lp.limiter, template: lp.template.clone(), notes: Vec::new() };
     for s in plan.sections.iter().filter(|s| s.kind == Kind::Led) {
-        let Some(led) = s.parts.iter().find_map(|(ii, _)| lp.leds.iter().find(|l| l.node == insts[*ii].node.to_lowercase())) else { continue };
+        let Some(led) = s.parts.iter().find_map(|(ii, _)| lp.leds.iter().find(|l| l.node == insts[*ii].node.to_lowercase())).cloned() else { continue };
         let Some((_, _, _, _, mat)) = written.iter().find(|w| w.0 == s.name) else { continue };
         let generic = files.get(mat).and_then(|b| Msg::parse(b).ok()).unwrap_or_default();
         let Some(mut m) = lp.template.clone() else {
@@ -228,6 +285,19 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
         };
         // the AC1 diffuse is both the look and the emission
         let tex = get_slot(&generic, "Base_BaseColorMap");
+        let light = crate::car::lights::glow_map(files, &generic);
+        let mut look = crate::car::panes::Look::default();
+        if let Some((_, img)) = &light {
+            for (ii, _) in &s.parts {
+                look.add(&crate::car::panes::look(&insts[*ii], img));
+            }
+        }
+        // a series painted in colours of its own shows those
+        if led.series && look.chroma() > 0.2 {
+            for l in lp.leds.iter_mut().filter(|l| l.index == led.index) {
+                l.colour = [1.0; 3];
+            }
+        }
         for slot in ["Base_NormalMap", "RoughnessMap", "txRoughness"] {
             set_slot(&mut m, slot, "");
         }
@@ -235,7 +305,19 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
         match &tex {
             Some(t) => {
                 set_slot(&mut m, "Base_BaseColorMap", t);
-                set_slot(&mut m, "Base_EmissiveMap", t);
+                set_slot(&mut m, "Base_EmissiveMap", light.as_ref().map_or(t, |(g, _)| g));
+                // its shape is cut from the picture by alpha, which an LED
+                // material has no map for: its light, black around it
+                if let (Some((g, _)), true) = (&light, get_prop(&generic, "Base_HasOpacityMap", 1).is_some_and(|v| v[0] > 0.5)) {
+                    set_slot(&mut m, "Base_BaseColorMap", g);
+                }
+                // a bar drawn on a digital display: AC1 hides what is not
+                // lit, and a display is no brighter than its dials
+                if led.series && crate::car::lights::is_screen(&s.name, t) {
+                    set_prop(&mut m, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
+                    let k = crate::car::lights::dial_strength(materials::SCREEN_LIGHT, look.glow() as f32).max(0.2);
+                    set_prop(&mut m, "Base_EmissiveIntensity", &[k]);
+                }
                 set_prop(&mut m, "Base_HasBaseColorMap", &[1.0]);
                 set_prop(&mut m, "Base_HasEmissiveMap", &[1.0]);
             }
@@ -265,7 +347,7 @@ pub fn write(files: &mut Files, id: &str, plan: &Plan, insts: &[Inst], lp: &LedP
     let car = actor.msg_mut(103)?;
     let path = car.str(102).unwrap_or_else(|| format!("{base}\\instruments\\{id}.carledsystem"));
     let tmpl = files.get(&path).and_then(|b| Msg::parse(b).ok()).unwrap_or_default();
-    files.put(&path, led_system(&tmpl, lp).encode());
+    files.put(&path, led_system(&tmpl, &lp).encode());
     car.set_str(102, &path);
     // LED batches: our LED sections (the clean-up emptied the donor's)
     {
@@ -288,6 +370,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_bar_shares_the_games_lights() {
+        // few enough: one each
+        assert_eq!(slots(&[None, Some(0), Some(0)]), vec![Some(0), Some(1), Some(2)]);
+        // the Mercer's: a fuel light and an 80-segment bar
+        let mut w = vec![Some(2); 80];
+        w.push(None);
+        let s = slots(&w);
+        assert!(s.iter().all(|x| x.is_some_and(|x| x < MOST)));
+        assert_eq!(s[80], Some(0));
+        assert_eq!((s[0], s[79]), (Some(1), Some(25)));
+        // in order, 3 or 4 segments to a light
+        assert!(s[..80].windows(2).all(|p| p[1] == p[0] || p[1] == p[0].map(|x| x + 1)));
+        for x in 1..26 {
+            assert!((3..=4).contains(&s[..80].iter().filter(|v| **v == Some(x)).count()));
+        }
+        // two bars and more single lights than there are: every bar has some
+        let w: Vec<Option<usize>> = std::iter::repeat_n(None, 30).chain(std::iter::repeat_n(Some(0), 10)).chain(std::iter::repeat_n(Some(1), 50)).collect();
+        let s = slots(&w);
+        assert_eq!(s.iter().filter(|x| x.is_none()).count(), 6);
+        assert!(s[30..].iter().all(|x| x.is_some_and(|x| (24..26).contains(&x))));
+    }
+
+    #[test]
     fn no_leds_empties_every_group() {
         let mut t = Msg::default();
         let mut g = Msg::default();
@@ -308,7 +413,7 @@ mod tests {
 
     #[test]
     fn shift_lights_stay_below_the_limiter() {
-        let p = LedPlan { limiter: 7000.0, leds: vec![Led { index: 0, node: "a".into(), what: LedKind::Rpm(7500.0, Some(8.0)), colour: [1.0, 0.0, 0.0] }], ..Default::default() };
+        let p = LedPlan { limiter: 7000.0, leds: vec![Led { index: 0, node: "a".into(), what: LedKind::Rpm(7500.0, Some(8.0)), colour: [1.0, 0.0, 0.0], series: false }], ..Default::default() };
         let m = led_system(&Msg::default(), &p);
         let r = m.sub(1).unwrap().subs(1)[0].f32(2).unwrap();
         assert!(r < 7000.0);

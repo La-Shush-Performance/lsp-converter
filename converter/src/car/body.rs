@@ -780,6 +780,13 @@ fn section_geo(s: &Sec, insts: &[Inst], f: &Frame, bones: &[Bone]) -> (Geo, usiz
     (g, pairs)
 }
 
+/// `b`'s triangles added to `a`.
+fn join(a: &mut Geo, b: &Geo) {
+    let base = a.verts.len() as u32;
+    a.verts.extend(b.verts.iter().copied());
+    a.idx.extend(b.idx.iter().map(|i| i + base));
+}
+
 pub struct Written {
     /// (section name, kind, kn5 material, interior, material path)
     pub sections: Vec<(String, Kind, usize, bool, String)>,
@@ -797,10 +804,43 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], f
     let mut ext_secs = Vec::new();
     let mut int_secs = Vec::new();
     let mut pairs_total = 0;
-    for s in &p.sections {
+    // the outer glass is one sheet facing out; what of it is really the
+    // cockpit's side joins the cockpit's glass
+    let mut inner = Geo::default();
+    for s in p.sections.iter().filter(|s| s.kind == Kind::Glass && s.interior) {
+        join(&mut inner, &section_geo(s, insts, f, &p.int_bones).0);
+    }
+    let wheel = geometry::worlds_of(&p.int_bones).get("STEER_BASE").map(|m| [m[12], m[13], m[14]]).unwrap_or([0.0, 0.75, 0.1]);
+    let inside = [0.0, wheel[1] as f32, wheel[2] as f32 - 0.3];
+    let mut outer: HashMap<String, Geo> = HashMap::new();
+    let mut to_cockpit = Geo::default();
+    let mut extra: Vec<Sec> = Vec::new();
+    for s in p.sections.iter().filter(|s| s.kind == Kind::Glass && !s.interior) {
+        let (mut g, pairs) = section_geo(s, insts, f, &p.ext_bones);
+        pairs_total += pairs;
+        let (int, inn, doubled) = crate::car::panes::one_sheet(&mut g, &inner, inside);
+        if inn + doubled > 0 {
+            notes.push(format!("glass: {} is one sheet facing out, as on stock cars: {inn} triangle(s) faced the driver ({} now the cockpit's glass), {doubled} lay over another sheet", s.name, int.tris()));
+        }
+        if int.tris() > 0 {
+            join(&mut to_cockpit, &int);
+            if extra.is_empty() && !p.sections.iter().any(|x| x.kind == Kind::Glass && x.interior && x.name == "INT_WINDOWS") {
+                extra.push(Sec { name: "INT_WINDOWS".into(), kind: Kind::Glass, material: s.material, interior: true, parts: Vec::new(), clip: HashMap::new() });
+            }
+        }
+        outer.insert(s.name.clone(), g);
+    }
+    for s in p.sections.iter().chain(&extra) {
         let m = &k.materials[s.material];
         let bones = if s.interior { &p.int_bones } else { &p.ext_bones };
-        let (geo, pairs) = section_geo(s, insts, f, bones);
+        let (geo, pairs) = match outer.remove(&s.name).filter(|_| s.kind == Kind::Glass && !s.interior) {
+            Some(g) => (g, 0),
+            None => section_geo(s, insts, f, bones),
+        };
+        let mut geo = geo;
+        if s.kind == Kind::Glass && s.interior && s.name == "INT_WINDOWS" {
+            join(&mut geo, &to_cockpit);
+        }
         pairs_total += pairs;
         if geo.tris() == 0 {
             continue;

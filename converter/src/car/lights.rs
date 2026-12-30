@@ -68,9 +68,9 @@ use crate::car::body::Plan;
 use crate::car::frame::{self, Frame};
 use crate::car::fx;
 use crate::car::geometry::Inst;
-use crate::car::materials::{Hints, Kind};
+use crate::car::materials::{self, Hints, Kind};
 use crate::files::Files;
-use crate::io::material::{get_slot, set_prop, set_slot};
+use crate::io::material::{get_prop, get_slot, set_prop, set_slot};
 use crate::io::pb::{Msg, Val};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -476,24 +476,83 @@ const DIAL_GLOW: f32 = 0.10;
 /// being its picture's mean brightness. Converted dials used the whole
 /// picture as the light at up to 2: "tutto il quadrante", the bloom blinding
 /// at night (OverTake, 16 Nov 2026).
-fn dial_strength(k: f32, glow: f32) -> f32 {
+pub fn dial_strength(k: f32, glow: f32) -> f32 {
     if k * glow > DIAL_GLOW { (DIAL_GLOW / glow).max(0.1) } else { k }
 }
 
 /// A digital display by its section or picture name. Stock ones glow like
 /// their face: int_lcd 0.29 on the RX-7 FD and 0.54 on the X-Bow GT2, against
 /// a dial's 0.10 at most.
-fn is_screen(section: &str, picture: &str) -> bool {
+pub fn is_screen(section: &str, picture: &str) -> bool {
     let file = picture.rsplit('\\').next().unwrap_or(picture);
     regex::Regex::new(r"(?i)(lcd|display|screen|digit|motec|icon)").unwrap().is_match(&format!("{section} {file}"))
 }
 
-/// A texture this conversion wrote, at 512 texels or less.
-fn written_picture(files: &Files, path: &str) -> Option<crate::io::texture::Image> {
+/// The light map of a lit part (`materials::glow_image`) from the picture its
+/// material `m` wears, written beside it once: its path and the map itself.
+pub fn glow_map(files: &mut Files, m: &Msg) -> Option<(String, crate::io::texture::Image)> {
+    let picture = get_slot(m, "Base_BaseColorMap").filter(|p| !p.is_empty())?;
+    let cut = get_prop(m, "Base_HasOpacityMap", 1).filter(|v| v[0] > 0.5).map(|_| m.f32(10).unwrap_or(0.2));
+    let img = materials::glow_image(&written_picture(files, &picture, 2048)?, cut);
+    let path = format!("{}_glow{}.texture", picture.strip_suffix(".texture").unwrap_or(&picture), cut.map(|c| format!("_{:.0}", c * 100.0)).unwrap_or_default());
+    if files.get(&path).is_none() {
+        let e = crate::io::texture::encode(&img, crate::io::texture::Fmt::Bc7, true, "glow.png");
+        files.put(&path, e.header);
+        files.put(&format!("{path}mips"), e.mips);
+    }
+    Some((path, img))
+}
+
+/// A livery's own material `m` for a section whose first skin's material
+/// `lit` is a lamp, an LED or a lit dash part by now: lit the same way, by the
+/// livery's picture. The livery materials are built after the lamps and never
+/// had any of it (wdts_nissan_skyline_hr34's clock cluster was dark at night
+/// on the 8 liveries with a picture of their own).
+pub fn lit_as(files: &mut Files, lit: &Msg, kind: Kind, m: &mut Msg) {
+    match kind {
+        Kind::Lamp => {
+            for s in ["FunctionMask1", "FunctionMask2"] {
+                if let Some(t) = get_slot(lit, s).filter(|t| !t.is_empty()) {
+                    set_slot(m, s, &t);
+                }
+            }
+            colour_props(m);
+        }
+        Kind::Led => {
+            let picture = get_slot(m, "Base_BaseColorMap").filter(|p| !p.is_empty());
+            let cut = get_prop(m, "Base_HasOpacityMap", 1).is_some_and(|v| v[0] > 0.5);
+            let light = glow_map(files, m);
+            if let (Some(p), Some((g, _))) = (picture, light) {
+                *m = lit.clone();
+                set_slot(m, "Base_BaseColorMap", if cut { &g } else { &p });
+                set_slot(m, "Base_EmissiveMap", &g);
+            }
+        }
+        Kind::Glass | Kind::GaugeGlass | Kind::Mirror | Kind::Emissive => {}
+        _ => {
+            let on = |m: &Msg, n: &str| get_prop(m, n, 1).is_some_and(|v| v[0] > 0.0);
+            if !(on(lit, "Base_HasEmissiveMap") && on(lit, "Base_EmissiveIntensity")) || on(m, "Base_HasEmissiveMap") {
+                return;
+            }
+            if let Some((g, _)) = glow_map(files, m) {
+                for (n, w) in [("Base_EmissiveColor", 4), ("Base_EmissiveIntensity", 1)] {
+                    if let Some(v) = get_prop(lit, n, w) {
+                        set_prop(m, n, &v);
+                    }
+                }
+                set_slot(m, "Base_EmissiveMap", &g);
+                set_prop(m, "Base_HasEmissiveMap", &[1.0]);
+            }
+        }
+    }
+}
+
+/// A texture this conversion wrote, at `most` texels a side or less.
+fn written_picture(files: &Files, path: &str, most: u32) -> Option<crate::io::texture::Image> {
     let head = files.get(path)?;
     let mips = files.get(&format!("{path}mips"))?;
     let page = |i: usize| mips.get(i * 65536..((i + 1) * 65536).min(mips.len())).map(|s| s.to_vec());
-    let (w, h, px, _) = crate::stats::albedo::texture_mip(head, &page, 512)?;
+    let (w, h, px, _) = crate::stats::albedo::texture_mip(head, &page, most)?;
     Some(crate::io::texture::Image { w, h, px: px.into_iter().flatten().collect() })
 }
 
@@ -561,18 +620,20 @@ pub fn write(files: &mut Files, id: &str, stem: &str, plan: &Plan, insts: &[Inst
         // lit by its picture: a pale dial would glow all over, where stock
         // light maps light the figures only
         let picture = get_slot(&m, "Base_BaseColorMap").unwrap_or_default();
+        let light = glow_map(files, &m);
         if is_screen(&s.name, &picture) {
             // a digital display lights its whole face on stock cars too
-        } else if let Some(img) = written_picture(files, &picture) {
+            k = k.min(materials::SCREEN_LIGHT);
+        } else if let Some((_, img)) = &light {
             let mut l = crate::car::panes::Look::default();
             for (ii, _) in &s.parts {
-                l.add(&crate::car::panes::look(&insts[*ii], &img));
+                l.add(&crate::car::panes::look(&insts[*ii], img));
             }
             k = dial_strength(k, l.glow() as f32);
         }
         set_prop(&mut m, "Base_EmissiveColor", &[h[0], h[1], h[2], 0.0]);
         set_prop(&mut m, "Base_EmissiveIntensity", &[k]);
-        if let Some(t) = get_slot(&m, "Base_BaseColorMap") {
+        if let Some((t, _)) = light {
             set_slot(&mut m, "Base_EmissiveMap", &t);
             set_prop(&mut m, "Base_HasEmissiveMap", &[1.0]);
         }
@@ -839,6 +900,32 @@ mod tests {
         assert!(is_screen("INT_DASH_GLOW", "content\\cars\\ks_x\\texture\\int_display.texture"));
         assert!(!is_screen("INT_GAUGES_AT_2", "content\\cars\\ks_display_car\\texture\\int_gauges.texture"));
     }
+    #[test]
+    fn a_liverys_own_dash_picture_is_lit_too() {
+        let mut files = Files::default();
+        let mut picture = |name: &str| {
+            let px = (0..64u32).flat_map(|i| if i % 8 < 2 { [255, 255, 255, 255] } else { [4, 6, 16, 255] }).collect();
+            let e = crate::io::texture::encode(&crate::io::texture::Image { w: 8, h: 8, px }, crate::io::texture::Fmt::Bc7, true, "x.png");
+            files.put(name, e.header);
+            files.put(&format!("{name}mips"), e.mips);
+            let mut m = Msg::default();
+            set_slot(&mut m, "Base_BaseColorMap", name);
+            m
+        };
+        let (mut lit, mut own) = (picture("a\\dial.texture"), picture("b\\dial.texture"));
+        // not lit on the first skin: left alone
+        lit_as(&mut files, &lit, Kind::Generic, &mut own);
+        assert_eq!(get_slot(&own, "Base_EmissiveMap").unwrap_or_default(), "");
+        set_prop(&mut lit, "Base_EmissiveIntensity", &[0.4]);
+        set_prop(&mut lit, "Base_EmissiveColor", &[1.0, 0.5, 0.0, 0.0]);
+        set_prop(&mut lit, "Base_HasEmissiveMap", &[1.0]);
+        lit_as(&mut files, &lit, Kind::Generic, &mut own);
+        assert_eq!(get_slot(&own, "Base_EmissiveMap").unwrap(), "b\\dial_glow.texture");
+        assert_eq!(get_prop(&own, "Base_EmissiveIntensity", 1).unwrap(), vec![0.4]);
+        assert_eq!(get_prop(&own, "Base_EmissiveColor", 4).unwrap()[1], 0.5);
+        assert!(files.get("b\\dial_glow.texture").is_some() && files.get("b\\dial_glow.texturemips").is_some());
+    }
+
     #[test]
     fn mask_channels() {
         let s: BTreeSet<Func> = [Func::Low, Func::High].into_iter().collect();

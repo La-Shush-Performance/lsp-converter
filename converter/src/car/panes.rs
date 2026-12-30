@@ -58,7 +58,8 @@ impl Look {
         let m = self.mean();
         SEE_THROUGH.contains(&m) && (self.alpha_sq / self.area.max(1e-12) - m * m).max(0.0).sqrt() < EVEN
     }
-    fn chroma(&self) -> f64 {
+    /// How far from grey its mean colour is.
+    pub fn chroma(&self) -> f64 {
         let c = self.rgb.map(|v| v / self.area.max(1e-12));
         c.iter().copied().fold(f64::MIN, f64::max) - c.iter().copied().fold(f64::MAX, f64::min)
     }
@@ -205,6 +206,153 @@ pub fn windscreen_uvs(g: &mut Geo) -> bool {
     true
 }
 
+/// Two sheets this close (m) are the two faces, or a double, of one window.
+const SHEET_GAP: f32 = 0.06;
+
+type V3 = [f32; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// A triangle's corners and unit face normal; None when it has no area.
+fn face(g: &Geo, t: usize) -> Option<([V3; 3], V3)> {
+    let p = [0, 1, 2].map(|k| g.verts[g.idx[t * 3 + k] as usize].pos);
+    let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+    let l = dot(n, n).sqrt();
+    (l > 1e-10).then(|| (p, n.map(|v| v / l)))
+}
+
+/// Triangles by the 10 cm cells they come near, for "is there glass here".
+struct Near {
+    tris: Vec<Option<([V3; 3], V3)>>,
+    cells: std::collections::HashMap<[i32; 3], Vec<u32>>,
+}
+
+impl Near {
+    const CELL: f32 = 0.1;
+
+    fn new(g: &Geo) -> Near {
+        let tris: Vec<_> = (0..g.tris()).map(|t| face(g, t)).collect();
+        let mut cells: std::collections::HashMap<[i32; 3], Vec<u32>> = Default::default();
+        for (t, f) in tris.iter().enumerate() {
+            let Some((p, _)) = f else { continue };
+            let lo = [0, 1, 2].map(|c| ((p.iter().map(|q| q[c]).fold(f32::MAX, f32::min) - SHEET_GAP) / Self::CELL).floor() as i32);
+            let hi = [0, 1, 2].map(|c| ((p.iter().map(|q| q[c]).fold(f32::MIN, f32::max) + SHEET_GAP) / Self::CELL).floor() as i32);
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        cells.entry([x, y, z]).or_default().push(t as u32);
+                    }
+                }
+            }
+        }
+        Near { tris, cells }
+    }
+
+    /// Whether a triangle `ok` lets through lies over `q` along `n`, within
+    /// the gap, and is parallel to it (either way round).
+    fn over(&self, q: V3, n: V3, ok: impl Fn(usize, V3) -> bool) -> bool {
+        let Some(list) = self.cells.get(&q.map(|v| (v / Self::CELL).floor() as i32)) else { return false };
+        list.iter().any(|&t| {
+            let Some((p, m)) = &self.tris[t as usize] else { return false };
+            let d = dot(n, *m);
+            if d.abs() < 0.8 || !ok(t as usize, *m) {
+                return false;
+            }
+            let k = dot(sub(p[0], q), *m) / d;
+            if k.abs() > SHEET_GAP {
+                return false;
+            }
+            let x = [0, 1, 2].map(|c| q[c] + n[c] * k);
+            (0..3).all(|i| dot(cross(sub(p[(i + 1) % 3], p[i]), sub(x, p[i])), *m) >= -1e-7)
+        })
+    }
+}
+
+/// The outer glass as stock cars have it: one sheet, facing out.
+///
+/// Stock (`examples/glasslayers.rs`, 73 cars with an INT_WINDSHIELD): one
+/// EXT_WINDOWS sheet over the windscreen facing out on 72, none facing the
+/// driver on 72. An AC1 window can be several meshes: the FTruck Volvo FH
+/// has a tinted glass, a vinyl sheet over it and a third facing the cabin,
+/// all in EXT_WINDOWS; the third drew the outer glass's sun reflections
+/// between the driver and the road ("a weird film ... in sun", 30 Dec 2026).
+///
+/// `inner` is the cockpit's own glass, `inside` a point in the cabin. A
+/// triangle facing it goes where the cockpit has glass of its own, and is
+/// taken out and returned as cockpit glass where it is a window's inner face
+/// and the cockpit has none. One of two sheets facing out goes. Glass that
+/// is neither (a wind deflector's back) stays. Returns (cockpit glass,
+/// triangles facing in, triangles doubled).
+pub fn one_sheet(g: &mut Geo, inner: &Geo, inside: V3) -> (Geo, usize, usize) {
+    let all = Near::new(g);
+    let cockpit = Near::new(inner);
+    let mid = |p: &[V3; 3]| [0, 1, 2].map(|c| (p[0][c] + p[1][c] + p[2][c]) / 3.0);
+    let out = |t: usize| all.tris[t].as_ref().is_some_and(|(p, n)| dot(*n, sub(mid(p), inside)) > 0.0);
+    let outward: Vec<bool> = (0..g.tris()).map(out).collect();
+    let mut keep = vec![true; g.tris()];
+    let mut moved: Vec<usize> = Vec::new();
+    let (mut inn, mut doubled) = (0, 0);
+    for t in 0..g.tris() {
+        let Some((p, n)) = &all.tris[t] else { continue };
+        if outward[t] {
+            continue;
+        }
+        let c = mid(p);
+        if cockpit.over(c, *n, |_, _| true) {
+            keep[t] = false;
+            inn += 1;
+        } else if all.over(c, *n, |u, m| outward[u] && dot(m, *n) < 0.0) {
+            keep[t] = false;
+            inn += 1;
+            // round the cabin: not a lamp lens's inner face
+            let d = sub(c, inside);
+            if d[1] > -0.15 && d[0].hypot(d[2]) < 2.5 {
+                moved.push(t);
+            }
+        }
+    }
+    // a sheet over a sheet: gone where the other one covers it
+    let covered = |t: usize, keep: &[bool]| {
+        let (p, n) = all.tris[t].as_ref().unwrap();
+        let c = mid(p);
+        let points = [c, p[0], p[1], p[2]].map(|q| [0, 1, 2].map(|k| c[k] + (q[k] - c[k]) * 0.8));
+        points.iter().all(|q| all.over(*q, *n, |u, m| u != t && keep[u] && outward[u] && dot(m, *n) > 0.0))
+    };
+    let mut gone = Vec::new();
+    for t in (0..g.tris()).filter(|t| outward[*t] && all.tris[*t].is_some()) {
+        if covered(t, &keep) {
+            keep[t] = false;
+            gone.push(t);
+        }
+    }
+    for t in gone {
+        if covered(t, &keep) { doubled += 1 } else { keep[t] = true }
+    }
+    // cockpit glass on the cockpit's root; a moving part's inner face has no
+    // bone there and just goes
+    let mut int = Geo { verts: g.verts.clone(), idx: Vec::new() };
+    for t in moved {
+        let tri = &g.idx[t * 3..t * 3 + 3];
+        if tri.iter().all(|v| g.verts[*v as usize].bone == 0) {
+            int.idx.extend_from_slice(tri);
+        }
+    }
+    geometry::compact(&mut int);
+    if inn + doubled > 0 {
+        g.idx = g.idx.chunks_exact(3).zip(&keep).filter(|(_, k)| **k).flat_map(|(t, _)| t.iter().copied()).collect();
+        geometry::compact(g);
+    }
+    (int, inn, doubled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +404,52 @@ mod tests {
         assert!(!l(&[0.1, 0.9, 0.1, 0.9]).even());
         // clear and solid are neither
         assert!(!l(&[0.0, 0.01]).even() && !l(&[1.0, 1.0]).even());
+    }
+
+    /// A 1.2 x 0.4 m pane across the car at `z`, facing out (+z) or in.
+    fn pane(z: f32, outward: bool) -> Geo {
+        let v = |x: f32, y: f32| Vert { pos: [x, y, z], nrm: [0.0, 0.0, if outward { 1.0 } else { -1.0 }], uv: [0.0; 2], uv1: [0.0; 2], tan: [1.0, 0.0, 0.0, 1.0], bone: 0, pad: 0 };
+        let idx = if outward { vec![0, 1, 2, 0, 2, 3] } else { vec![0, 2, 1, 0, 3, 2] };
+        Geo { verts: vec![v(-0.6, 0.8), v(0.6, 0.8), v(0.6, 1.2), v(-0.6, 1.2)], idx }
+    }
+
+    fn joined(parts: &[Geo]) -> Geo {
+        let mut g = Geo { verts: vec![], idx: vec![] };
+        for p in parts {
+            let b = g.verts.len() as u32;
+            g.verts.extend(p.verts.iter().copied());
+            g.idx.extend(p.idx.iter().map(|i| i + b));
+        }
+        g
+    }
+
+    #[test]
+    fn outer_glass_is_one_sheet_facing_out() {
+        let inside = [0.0, 0.8, 0.0];
+        let none = Geo { verts: vec![], idx: vec![] };
+        // the Volvo's windscreen: glass, vinyl and an inner sheet, over the cockpit's own
+        let mut g = joined(&[pane(1.000, true), pane(1.004, true), pane(0.990, false)]);
+        let (int, inn, doubled) = one_sheet(&mut g, &pane(0.98, false), inside);
+        assert_eq!((int.tris(), inn, doubled, g.tris()), (0, 2, 2, 2));
+        assert!(g.verts.iter().all(|v| v.nrm[2] > 0.0));
+        // no cockpit glass there: the inner face becomes it
+        let mut g = joined(&[pane(1.0, true), pane(0.99, false)]);
+        let (int, inn, doubled) = one_sheet(&mut g, &none, inside);
+        assert_eq!((int.tris(), inn, doubled, g.tris()), (2, 2, 0, 2));
+        // a headlight's two-sided lens is no cockpit glass
+        let lens = |outward: bool| { let mut g = pane(2.6, outward); g.verts.iter_mut().for_each(|v| v.pos[1] -= 0.4); g };
+        let mut g = joined(&[lens(true), lens(false)]);
+        let (int, inn, _) = one_sheet(&mut g, &none, inside);
+        assert_eq!((int.tris(), inn, g.tris()), (0, 2, 2));
+        // one sheet facing out, or one facing in on its own, is left alone
+        for f in [true, false] {
+            let mut g = pane(1.0, f);
+            assert_eq!(one_sheet(&mut g, &none, inside).0.tris(), 0);
+            assert_eq!(g.tris(), 2);
+        }
+        // two windows 20 cm apart are two windows
+        let mut g = joined(&[pane(1.0, true), pane(1.2, true)]);
+        one_sheet(&mut g, &none, inside);
+        assert_eq!(g.tris(), 4);
     }
 }

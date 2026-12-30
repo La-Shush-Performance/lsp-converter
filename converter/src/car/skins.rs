@@ -322,7 +322,11 @@ pub fn write(files: &mut Files, ident: &Identity, car: &Car, k: &Kn5, sections: 
             }
             let sk = skin.unwrap();
             let inp = MatIn { kind: s.kind, m, interior: s.interior, skin: Some((sk.folder.as_str(), sk.dir.clone())), metallic: is_metallic(&sk.folder) || is_metallic(&sk.display) };
-            let mm = materials::build(files, tex, t, &inp);
+            let mut mm = materials::build(files, tex, t, &inp);
+            // lamps, LEDs and lit dash parts, as the first skin's are by now
+            if let Some(lit) = files.get(s.path).and_then(|b| Msg::parse(b).ok()) {
+                crate::car::lights::lit_as(files, &lit, s.kind, &mut mm);
+            }
             let p = format!("{base}\\skins\\{}\\{}.material", materials::slug(&sk.folder), s.name);
             files.put(&p, mm.encode());
             slots.push((s.name.to_string(), p, s.kind == Kind::Paint));

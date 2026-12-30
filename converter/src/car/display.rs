@@ -275,7 +275,7 @@ pub fn page(s: &Screen, idx: usize, limiter: f64) -> Page {
     let mut css = String::new();
     css.push_str("@font-face { font-family: ac1digital; src: url('../../common_assets/displays/fonts/digital-7_mono.ttf'); }\n");
     css.push_str("@font-face { font-family: ac1text; src: url('../../common_assets/displays/fonts/robotocondensed-bold.ttf'); }\n");
-    css.push_str(&format!("body {{ width: {width}px; height: {height}px; margin: 0; overflow: hidden; background-color: #050607; }}\n"));
+    css.push_str(&format!("body {{ width: {width}px; height: {height}px; margin: 0; overflow: hidden; background-color: #000000; }}\n"));
     css.push_str(".item { position: absolute; white-space: nowrap; line-height: 1; }\n");
     css.push_str("body.ac1-redline .rpm { color: #ff2010 !important; }\n");
     css.push_str(".bar { position: absolute; overflow: hidden; background-size: 100% 100%; }\n");
