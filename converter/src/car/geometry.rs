@@ -218,18 +218,59 @@ fn normal_matrix(m: &M4) -> M4 {
     }
 }
 
+/// A mesh's triangle, unless it is none (two corners the same, or a corner
+/// that does not exist).
+pub fn tri(mesh: &Mesh, t: usize) -> Option<[usize; 3]> {
+    let v = [0, 1, 2].map(|j| mesh.index(t * 3 + j) as usize);
+    (v.iter().all(|x| *x < mesh.vertex_count) && v[0] != v[1] && v[1] != v[2] && v[0] != v[2]).then_some(v)
+}
+
+/// Whether most of a mesh's stored normals point out of the front of its
+/// triangles as stored.
+fn normals_in_front(mesh: &Mesh) -> bool {
+    let (mut yes, mut no) = (0usize, 0usize);
+    for v in (0..mesh.index_count() / 3).filter_map(|t| tri(mesh, t)) {
+        let p = v.map(|x| mesh.position(x).map(|c| c as f64));
+        let s = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let c = cross(s(p[1], p[0]), s(p[2], p[0]));
+        let d: f64 = v.iter().map(|x| dot(c, mesh.normal(*x).map(|n| n as f64))).sum();
+        yes += (d > 0.0) as usize;
+        no += (d < 0.0) as usize;
+    }
+    yes >= no
+}
+
 /// Append one instance to a section, transformed by `m` (AC1 world -> the
 /// target space, e.g. with the datum), skinned to `bone`.
+///
+/// AC1 draws a mirrored node's triangles as they are stored: seen from
+/// outside, their other side. The exporters that keep a mirror either turn
+/// the triangles round for it (their stored normals then lie behind them:
+/// nstyle_1jz_s15's painted shell), and they stay as they are; or they do
+/// not, and AC1 shows the part inside out (an alternator, the RX-7's dash
+/// pad): turned here, so that it is drawn on the side its normals point to.
+/// Glass is another matter: `append_glass`.
 pub fn append(g: &mut Geo, mesh: &Mesh, m: &M4, bone: u16) {
+    append_as(g, mesh, m, bone, det3(m) < 0.0 && normals_in_front(mesh), false)
+}
+
+/// `append` for a single sheet that must be drawn on the side AC1 draws it:
+/// the window_left of three JZX90s is dark from outside in AC1 (their
+/// previews), its normals pointing into the cabin. The normals follow.
+pub fn append_glass(g: &mut Geo, mesh: &Mesh, m: &M4, bone: u16) {
+    append_as(g, mesh, m, bone, false, det3(m) < 0.0 && normals_in_front(mesh))
+}
+
+fn append_as(g: &mut Geo, mesh: &Mesh, m: &M4, bone: u16, flip: bool, turn_normals: bool) {
     let base = g.verts.len() as u32;
     let nm = normal_matrix(m);
-    let flip = det3(m) < 0.0;
     let n = mesh.vertex_count;
     for v in 0..n {
         let p = mesh.position(v);
         let q = frame::xform(m, [p[0] as f64, p[1] as f64, p[2] as f64]);
         let nr = mesh.normal(v);
         let nn = norm3(frame::xdir(&nm, [nr[0] as f64, nr[1] as f64, nr[2] as f64]));
+        let nn = if turn_normals { nn.map(|c| -c) } else { nn };
         let t = mesh.tangent(v);
         let tt = frame::xdir(m, [t[0] as f64, t[1] as f64, t[2] as f64]);
         // Gram-Schmidt against the normal
@@ -245,12 +286,8 @@ pub fn append(g: &mut Geo, mesh: &Mesh, m: &M4, bone: u16) {
             pad: 0,
         });
     }
-    let ic = mesh.index_count() / 3 * 3;
-    for t in (0..ic).step_by(3) {
-        let (a, b, c) = (mesh.index(t) as usize, mesh.index(t + 1) as usize, mesh.index(t + 2) as usize);
-        if a >= n || b >= n || c >= n || a == b || b == c || a == c {
-            continue;
-        }
+    for t in 0..mesh.index_count() / 3 {
+        let Some([a, b, c]) = tri(mesh, t) else { continue };
         if flip {
             g.idx.extend_from_slice(&[base + a as u32, base + c as u32, base + b as u32]);
         } else {
@@ -804,6 +841,38 @@ mod tests {
     fn quad() -> Geo {
         let v = |x: f32, z: f32| Vert { pos: [x, 0.0, z], nrm: [0.0, 1.0, 0.0], uv: [x, z], uv1: [0.0; 2], tan: [1.0, 0.0, 0.0, 1.0], bone: 0, pad: 0 };
         Geo { verts: vec![v(0., 0.), v(1., 0.), v(1., 1.), v(0., 1.)], idx: vec![0, 2, 1, 0, 3, 2] }
+    }
+
+    #[test]
+    fn a_mirrored_part_faces_the_way_ac1_shows_it() {
+        // one triangle facing +x as stored, its normals +x or (turned round by
+        // its exporter) -x, on a node mirrored in x
+        let tri = |n: f32| -> Vec<u8> {
+            [[1.0f32, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]].iter()
+                .flat_map(|p| [p[0], p[1], p[2], n, 0.0, 0.0, p[1], p[2], 0.0, 1.0, 0.0]).flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let idx: Vec<u8> = [0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut mirror = frame::I4;
+        mirror[0] = -1.0;
+        // which way (x) the triangle and its normals face at -1 (outwards: -x)
+        let at = |n: f32, glass: bool, m: &M4| {
+            let verts = tri(n);
+            let mesh = Mesh { cast_shadows: true, visible: true, transparent: false, skin_bones: Vec::new(), vertex_count: 3, stride: 11, vertex_bytes: &verts, index_bytes: &idx, material_id: 0, layer: 0, lod_in: 0.0, lod_out: 0.0, renderable: true };
+            let mut g = Geo::default();
+            if glass { append_glass(&mut g, &mesh, m, 0) } else { append(&mut g, &mesh, m, 0) }
+            let p = [0, 1, 2].map(|k| g.verts[g.idx[k] as usize].pos.map(|c| c as f64));
+            let s = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            (cross(s(p[1], p[0]), s(p[2], p[0]))[0].signum(), g.verts[0].nrm[0])
+        };
+        // plain: as stored
+        assert_eq!(at(1.0, false, &frame::I4), (1.0, 1.0));
+        assert_eq!(at(1.0, true, &frame::I4), (1.0, 1.0));
+        // turned round by the exporter: left alone, normals on the drawn side
+        assert_eq!(at(-1.0, false, &mirror), (1.0, 1.0));
+        assert_eq!(at(-1.0, true, &mirror), (1.0, 1.0));
+        // not turned: a solid part to its normals, glass as AC1 draws it
+        assert_eq!(at(1.0, false, &mirror), (-1.0, -1.0));
+        assert_eq!(at(1.0, true, &mirror), (1.0, 1.0));
     }
 
     /// meshopt welds by raw bytes: every byte of a vertex must be a field.

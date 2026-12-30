@@ -15,6 +15,7 @@ pub mod belts;
 pub mod brand;
 pub mod body;
 pub mod cameras;
+pub mod discs;
 pub mod display;
 pub mod driver;
 pub mod exhaust;
@@ -454,6 +455,7 @@ pub fn convert(o: &Opts) -> Result<Report> {
     notes.extend(frame.notes.iter().cloned());
     let mut insts = geometry::flatten_with(&k, &leds::nodes(&car), &mut notes);
     let mut hints = materials::Hints::from_data(car.ini("lights.ini"), car.ini("mirrors.ini"), skin_textures(&car));
+    hints.eye = <[f64; 3]>::try_from(car.ini("car.ini").nums("GRAPHICS", "DRIVEREYES")).ok().map(|e| frame.evo(e));
     hints.paint = materials::paint_fallback(&k.materials, &hints);
     // what only some skins carry: car parts, out of the body
     let (part_sets, taken, n) = inserts::assign(&csp_plan, &insts);
@@ -521,9 +523,10 @@ pub fn convert(o: &Opts) -> Result<Report> {
     let donor_ext = files.get(&format!("{base}\\meshes\\{stem}_exterior.mesh")).map(|b| body::bones_of(b)).unwrap_or_default();
     let d = frame.datum;
     let mut anim = animparts::plan(&animparts::Input { k: &k, ac1_dir: &car.dir, data: &car.data, ah: [d[0] as f32, d[1] as f32, d[2] as f32] });
-    let plan = body::plan(&k, &insts, &frame, &hints, &donor_ext, Some(&mut anim));
+    let mut plan = body::plan(&k, &insts, &frame, &hints, &donor_ext, Some(&mut anim));
     notes.extend(plan.notes.iter().cloned());
     let default_skin = car.skins.first().map(|s| (s.as_str(), car.skin_dir(s)));
+    notes.extend(panes::split_dark(&mut plan.sections, &k, &insts, &materials::Tex::new(&k, &id), default_skin.as_ref().map(|(_, p)| p.as_path())));
     let author = body::Author { files: car.lods.iter().map(|l| l.file.clone()).collect(), hints: &hints, anim: Some(&anim), skip: csp_plan.hides.keys().cloned().collect() };
     // the texture size plan: a measuring pass over the stages that write
     // textures (nothing encoded, every file it touched rolled back), then
@@ -541,8 +544,8 @@ pub fn convert(o: &Opts) -> Result<Report> {
             let wh = wheels::write(&mut files, &id, &stem, &k, &insts, &plan.wheel_parts, &frame, &hints, &mut m, &templates, default_skin.clone(), game.as_ref(), race_tyres)?;
             belts::write(&mut files, &id, &stem, &k, &insts, &frame, &mut m, &templates, default_skin.clone())?;
             let (parts, _) = parts::write(&mut files, &base, &stem, &ident.brand, &car, &k, &insts, &frame, &plan, &part_sets, &mut m, &templates, &hints);
-            let secs: Vec<skins::Section> = w.sections.iter().map(|(n, kind, mi, int, p)| skins::Section { name: n, kind: *kind, material: *mi, interior: *int, path: p }).collect();
-            skins::write(&mut files, &ident, &car, &k, &secs, &wh.rim_mats, &mut m, &templates, paint_tmpl.clone(), &parts)?;
+            let secs: Vec<skins::Section> = w.sections.iter().map(|(n, kind, mi, int, p)| skins::Section { name: n, kind: *kind, material: *mi, interior: *int, path: p, plan: plan.named(n) }).collect();
+            skins::write(&mut files, &ident, &car, &k, &insts, &secs, &wh.rim_mats, &mut m, &templates, paint_tmpl.clone(), &parts)?;
             Ok(())
         })();
         files.rollback();
@@ -577,8 +580,8 @@ pub fn convert(o: &Opts) -> Result<Report> {
     let (parts, n) = parts::write(&mut files, &base, &stem, &ident.brand, &car, &k, &insts, &frame, &plan, &part_sets, &mut tex, &templates, &hints);
     notes.extend(n);
     laps.lap("parts");
-    let secs: Vec<skins::Section> = written.sections.iter().map(|(n, kind, m, int, p)| skins::Section { name: n, kind: *kind, material: *m, interior: *int, path: p }).collect();
-    let sk = skins::write(&mut files, &ident, &car, &k, &secs, &wheels.rim_mats, &mut tex, &templates, paint_tmpl, &parts)?;
+    let secs: Vec<skins::Section> = written.sections.iter().map(|(n, kind, m, int, p)| skins::Section { name: n, kind: *kind, material: *m, interior: *int, path: p, plan: plan.named(n) }).collect();
+    let sk = skins::write(&mut files, &ident, &car, &k, &insts, &secs, &wheels.rim_mats, &mut tex, &templates, paint_tmpl, &parts)?;
     notes.extend(sk.notes);
     laps.lap("skins");
     notes.extend(identity::apply(&mut files, &ident, &car)?);

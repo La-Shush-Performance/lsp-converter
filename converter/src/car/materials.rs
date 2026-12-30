@@ -147,6 +147,11 @@ pub struct Hints {
     pub tinted: HashMap<String, bool>,
     /// lower-case cockpit node names the size of a window (`panes::find`)
     pub panes: HashSet<String>,
+    /// lower-case node names, outside the cockpit by the mod's tree, of the
+    /// clear covers over the gauges (`panes::find`)
+    pub gauges: HashSet<String>,
+    /// the driver's eye (car.ini DRIVEREYES) in EVO axes, for `panes::find`
+    pub eye: Option<[f64; 3]>,
 }
 
 fn re(p: &str) -> regex::Regex {
@@ -318,7 +323,31 @@ pub fn apply_carbon(s: &mut Msg, scale: f32, own: Option<(&str, Option<&str>)>) 
     setp(s, "Red_UVscale", &[scale, scale]);
 }
 
-/// Materials AC1 never draws: alpha-tested, and the diffuse alpha (under
+/// The slot whose alpha says how much of a material shows. AC1's pixel
+/// shaders (system\shaders\win, disassembled 30 Dec 2026) write the colour
+/// picture's alpha, but these the normal map's: La Shush Street's spinning
+/// wheels (ksPerPixelNM, a black picture of alpha 1, a bump map of mean alpha
+/// 0.43) came out as solid plates over the brake discs. ksPerPixelNM_UV2
+/// reads it at the second UV set, which the converter does not carry.
+pub fn opacity_slot(m: &Material) -> &'static str {
+    let sh = m.shader.to_lowercase();
+    let from_normal = matches!(sh.as_str(), "ksperpixelnm" | "ksperpixelmultimap_at" | "ksperpixelmultimap_at_nmdetail");
+    if from_normal && m.texture("txNormal").is_some_and(|t| !t.is_empty()) { "txNormal" } else { "txDiffuse" }
+}
+
+/// A picture's colours with another's alpha, as fine as the finer of the
+/// two, each at its nearest texel.
+fn with_alpha(img: &Image, a: &Image) -> Image {
+    let (w, h) = (img.w.max(a.w), img.h.max(a.h));
+    let at = |i: &Image, x: u32, y: u32| ((y as u64 * i.h as u64 / h as u64) as usize * i.w as usize + (x as u64 * i.w as u64 / w as u64) as usize) * 4;
+    let px = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| {
+        let c = at(img, x, y);
+        [img.px[c], img.px[c + 1], img.px[c + 2], a.px[at(a, x, y) + 3]]
+    }).collect();
+    Image { w, h, px }
+}
+
+/// Materials AC1 never draws: alpha-tested, and the alpha it cuts by (under
 /// every skin, else the kn5's own) stays below the cut everywhere
 /// (ksAlphaRef, at least 0.03). Blended ones stay: clear glass of alpha 0
 /// still draws its reflection. Their meshes are left out of the
@@ -327,7 +356,7 @@ pub fn apply_carbon(s: &mut Msg, scale: f32, own: Option<(&str, Option<&str>)>) 
 /// stock stickers) they still showed as grey stripes over the livery.
 pub fn invisible(t: &Tex, mats: &[Material], skins: &[std::path::PathBuf]) -> HashSet<String> {
     mats.iter().filter(|m| m.alpha_tested).filter(|m| {
-        let Some(d) = m.texture("txDiffuse") else { return false };
+        let Some(d) = m.texture(opacity_slot(m)) else { return false };
         let cut = (prop(m, "ksAlphaRef").unwrap_or(0.0).max(0.03) * 255.0) as u8;
         let dirs: Vec<Option<&Path>> = if skins.is_empty() { vec![None] } else { skins.iter().map(|s| Some(s.as_path())).collect() };
         dirs.iter().all(|s| t.image(d, *s).is_some_and(|(img, _, _)| img.px.chunks_exact(4).all(|c| c[3] < cut)))
@@ -351,6 +380,9 @@ pub fn kind_of(m: &Material, node: &str, under_wheel: bool, blur: bool, cockpit:
     let both = format!("{name} {node_l}");
     if h.mirrors.contains(&node_l) {
         return Kind::Mirror;
+    }
+    if !under_wheel && h.gauges.contains(&node_l) {
+        return Kind::GaugeGlass;
     }
     if under_wheel {
         if sh.contains("tyre") || sh.contains("tire") || re(r"(tyre|tire)").is_match(&both) && !blur {
@@ -596,6 +628,8 @@ pub enum Role {
     /// what a lit part gives off (`glow_image`), with the alpha its shape is
     /// cut at x 1000 (0: not cut)
     Glow(u32),
+    /// a brake disc's face as bare metal: `bare_metal` by this gain x 10
+    Metal(u32),
     /// a grey mask: the brightest channel, scaled so the mask peaks at 1
     /// (AC1's coloured brake-glow map -> the stock white glow mask)
     Mask,
@@ -836,6 +870,25 @@ impl<'a> Tex<'a> {
         self.decode(h, &b).map(|img| (img, from_skin, h))
     }
 
+    /// The picture whose alpha is how much of the material shows, where the
+    /// material has one and it is there: its name and it.
+    pub fn opacity<'m>(&self, m: &'m Material, skin: Option<&Path>) -> Option<(&'m str, Image)> {
+        let of = |slot| m.texture(slot).filter(|t| !t.is_empty()).and_then(|t| Some((t, self.image(t, skin)?.0)));
+        of(opacity_slot(m)).or_else(|| of("txDiffuse"))
+    }
+
+    /// The colour picture as AC1 shows it: with the alpha of `opacity`.
+    pub fn shown(&self, m: &Material, skin: Option<&Path>) -> Option<Image> {
+        let img = self.image(m.texture("txDiffuse")?, skin)?.0;
+        if opacity_slot(m) == "txDiffuse" {
+            return Some(img);
+        }
+        Some(match self.opacity(m, skin) {
+            Some((_, a)) => with_alpha(&img, &a),
+            None => img,
+        })
+    }
+
     /// Decode a source image whose bytes hash to `h`, through the decode
     /// cache (counted for the timing note).
     fn decode(&self, h: u64, b: &[u8]) -> Option<Image> {
@@ -982,6 +1035,12 @@ impl<'a> Tex<'a> {
         files.put(path, e.header);
         files.put(&format!("{path}mips"), e.mips);
         path.to_string()
+    }
+
+    /// Write a grey mask the converter made.
+    pub fn made(&mut self, files: &mut Files, stem: &str, img: &Image) -> String {
+        let p = self.unique_path(&format!("{}\\texture", self.base), stem);
+        self.put(files, &p, img, Fmt::Bc4, false, &format!("{stem}.png"), false)
     }
 
     /// The material's AC1 detail map when it goes to a layer
@@ -1207,6 +1266,15 @@ impl<'a> Tex<'a> {
                 let a = Image { w: img.w, h: img.h, px };
                 let p = self.unique_path(&dir, &format!("{stem}_print"));
                 Some(self.put(files, &p, &a, Fmt::Bc7, true, &src, true))
+            }
+            Role::Metal(gain) => {
+                let img = texture::resize_to(&img, self.cap(true, own), true);
+                let lut: Vec<u8> = (0..256).map(|v| (lin_srgb(bare_metal(srgb_lin(v as f32 / 255.0), gain as f32 / 10.0)) * 255.0).round() as u8).collect();
+                let px = img.px.chunks_exact(4).flat_map(|c| [lut[c[0] as usize], lut[c[1] as usize], lut[c[2] as usize], 255]).collect();
+                let a = Image { w: img.w, h: img.h, px };
+                let p = self.unique_path(&dir, &format!("{stem}_metal"));
+                let fmt = colour_format(&a, false);
+                Some(self.put(files, &p, &a, fmt, true, &src, true))
             }
             Role::Glow(cut) => {
                 let img = texture::resize_to(&img, self.cap(true, own), true);
@@ -1498,8 +1566,10 @@ pub struct Templates {
     pub windshield_int: Msg,
     pub lamp_glass: Msg,
     pub lamp: Msg,
-    /// VehicleDisc (brake glow)
+    /// VehicleDisc (brake glow), bared to one plain base layer
     pub disc: Msg,
+    /// the donor's disc as it is, for the donor's own disc mesh
+    pub disc_stock: Msg,
     /// VehicleRim per slot, bared to one plain base layer
     pub rim: HashMap<RimSlot, Msg>,
 }
@@ -1537,6 +1607,11 @@ impl Templates {
         for (slot, f) in [(RimSlot::Rim, "EXT_RIM"), (RimSlot::Decal, "EXT_RIM_DECAL"), (RimSlot::Blur, "EXT_RIM_BLUR"), (RimSlot::BlurStatic, "EXT_RIM_BLUR_STATIC"), (RimSlot::DecalBlur, "EXT_RIM_DECAL_BLUR")] {
             rim.insert(slot, plain(&format!("{f}.material"))?);
         }
+        // a disc on its own: AC1's pictures fit none of the stock one's
+        let mut disc = donor_mat(files, id, "EXT_DISC.material")?;
+        let disc_stock = disc.clone();
+        disc.fields.retain(|f| !matches!(f.num, 20..=22));
+        crate::donor::single(&mut disc);
         // the Abarth's own windscreen dirt / refraction masks follow its UVs
         let mut windshield_int = donor_mat(files, id, "INT_WINDSHIELD.material")?;
         for n in ["DRS_CustomizedMap", "Rain_RefractionMask"] {
@@ -1551,7 +1626,8 @@ impl Templates {
             windshield_int,
             lamp_glass,
             lamp,
-            disc: donor_mat(files, id, "EXT_DISC.material")?,
+            disc,
+            disc_stock,
             rim,
         })
     }
@@ -1566,6 +1642,8 @@ pub struct MatIn<'m> {
     pub skin: Option<(&'m str, PathBuf)>,
     /// paint: metallic finish (from the skin name)
     pub metallic: bool,
+    /// outside windows and brake discs: what their meshes show (`panes::seen`)
+    pub seen: Option<crate::car::panes::Look>,
 }
 
 fn has(m: &Msg, name: &str) -> bool {
@@ -1608,7 +1686,9 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
     let skin = inp.skin.as_ref().map(|(n, p)| (*n, p.as_path()));
     let diffuse = m.texture("txDiffuse").unwrap_or("").to_string();
     match inp.kind {
-        Kind::Glass => glass(tex, if inp.interior { &t.glass_int } else { &t.glass_ext }, m, &diffuse, skin),
+        // the driver looks out through stock clear glass whatever is painted outside
+        Kind::Glass if inp.interior => t.glass_int.clone(),
+        Kind::Glass => glass(&t.glass_ext, inp.seen.as_ref()),
         Kind::LampGlass => {
             // the stock lens (clear, refractive); the AC1 lens texture only
             // where it carries colour (black.dds lenses are reflection only)
@@ -1657,12 +1737,13 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
             }
             l
         }
-        Kind::GaugeGlass => glass(tex, &t.glass_int, m, &diffuse, skin),
+        Kind::GaugeGlass => t.glass_int.clone(),
         Kind::Emissive => {
             // emi_refmat: int_elec_blanking, already UberVehicleInteriorMaterial
             let mut e = t.emissive.clone();
             let cut = if m.alpha_tested { prop(m, "ksAlphaRef").unwrap_or(0.0).max(0.2) } else { 0.2 };
-            let shaped = (m.blend_mode == 1 || m.alpha_tested) && tex.image(&diffuse, skin.map(|s| s.1)).is_some_and(|(img, _, _)| mean(&img)[3] < 0.98);
+            let shape = tex.opacity(m, skin.map(|s| s.1)).filter(|(_, img)| (m.blend_mode == 1 || m.alpha_tested) && mean(img)[3] < 0.98).map(|x| x.0);
+            let shaped = shape.is_some();
             // its picture is its light
             if let Some(p) = tex.get(files, &diffuse, Role::Glow(if shaped { (cut * 1000.0) as u32 } else { 0 }), skin) {
                 set_slot(&mut e, "Base_BaseColorMap", &p);
@@ -1678,8 +1759,8 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
             // drew each icon as a solid rectangle over the dash display,
             // where its twin DISPLAY_ICON_2 on the same texture cut out
             // (21 Nov 2026, "wrong parts" in the interior)
-            if shaped {
-                if let Some(ap) = tex.get(files, &diffuse, Role::Alpha, skin) {
+            if let Some(name) = shape {
+                if let Some(ap) = tex.get(files, name, Role::Alpha, skin) {
                     set_slot(&mut e, "Base_OpacityMap", &ap);
                     setp(&mut e, "Base_HasOpacityMap", &[1.0]);
                     setp(&mut e, "Base_Basecolor", &[0.0, 0.0, 0.0, 0.0]);
@@ -1688,72 +1769,121 @@ pub fn build(files: &mut Files, tex: &mut Tex, t: &Templates, inp: &MatIn) -> Ms
             }
             e
         }
-        Kind::Disc => {
-            // the stock disc shader (brake glow through its emissive map);
-            // the donor's disc-specific maps are dropped for the AC1 ones
-            let mut d = t.disc.clone();
-            if let Some((p, _)) = tex.albedo(files, m, skin, false) {
-                set_slot(&mut d, "Base_BaseColorMap", &p);
-                setp(&mut d, "Base_HasBaseColorMap", &[1.0]);
-            }
-            for n in ["Base_HasMetalnessMap", "Base_HasRoughnessMap", "Base_HasAmbientOcclusionMap", "Base_HasNormalMap", "Base_HasClearCoatNormalMap", "Red_Enable", "Scuff_Enable"] {
-                setp(&mut d, n, &[0.0]);
-            }
-            for n in ["SpatMap", "Base_MetalnessMap", "Base_RoughnessMap", "Base_AmbientOcclusionMap", "Base_NormalMap", "Base_ClearCoatNormalMap", "Scuff_IntensityMap"] {
-                set_slot(&mut d, n, "");
-            }
-            // the stock glow map is a white mask (the shader tints it with the
-            // brake temperature colour); AC1's txGlow is the coloured glow
-            if let Some(g) = m.texture("txGlow") {
-                if let Some(gp) = tex.get(files, g, Role::Mask, skin) {
-                    set_slot(&mut d, "Base_EmissiveMap", &gp);
-                }
-            }
-            // the blur set: VehicleDisc blends each map to its *Blur twin by
-            // saturate(Velocity * BlurBias) where Base_Has*Blur is set (the
-            // stock shader; 48 of 71 stock discs, the MX-5 NA among them, set
-            // the colour one). AC1's txBlur is that map; the other blur maps
-            // stay off, as the static maps they would pair with are.
-            let blur = m.texture("txBlur").and_then(|b| tex.get(files, b, Role::Color, skin));
-            let blur = blur.or_else(|| crate::io::material::get_slot(&d, "Base_BaseColorMap").filter(|p| !p.is_empty()));
-            if let Some(bp) = blur {
-                set_slot(&mut d, "Base_BaseColorMapBlur", &bp);
-                setp(&mut d, "Base_HasBaseColorMapBlur", &[1.0]);
-            }
-            for n in ["Base_HasNormalMapBlur", "Base_HasRoughnessMapBlur", "Base_HasMetalnessMapBlur", "Base_HasAmbientOcclusionMapBlur", "Base_HasClearCoatNormalMapBlur"] {
-                setp(&mut d, n, &[0.0]);
-            }
-            for n in ["Base_NormalMapBlur", "Base_RoughnessMapBlur", "Base_MetalnessMapBlur", "Base_AmbientOcclusionMapBlur", "Base_ClearCoatNormalMapBlur", "SplatMapBlur"] {
-                set_slot(&mut d, n, "");
-            }
-            let p = pbr(m, Kind::Disc);
-            setp(&mut d, "Base_Metalness", &[0.9]);
-            setp(&mut d, "Base_Roughness", &[p.rough.max(0.45)]);
-            d
-        }
+        Kind::Disc => disc(files, tex, &t.disc, inp, &diffuse, skin),
         _ => generic(files, tex, if inp.interior { &t.simple_int } else { &t.simple }, inp, &diffuse, skin, None),
     }
 }
 
-/// `glass` on a given stock template (the interior windscreen).
-pub fn glass_on(tex: &mut Tex, tmpl: &Msg, m: &Material, skin: Option<(&str, &Path)>) -> Msg {
-    glass(tex, tmpl, m, m.texture("txDiffuse").unwrap_or(""), skin)
+/// The stock window's alpha and the darkest AC1 alpha, between which outside
+/// glass goes from the stock tint to the stock dark one.
+const CLEAR_GLASS: f64 = 0.4;
+/// Stock dark glass (EXT_WINDOWS_2 of 11 cars, the BMW M2 among them): its
+/// tint and OpacityOverride, against 0.24, 0.29, 0.31 at 0.3 on clear glass.
+const DARK_TINT: f32 = 0.127;
+const DARK_OPACITY: f32 = 0.85;
+
+/// How dark outside glass is on the way from stock clear (0) to stock dark
+/// (1), in twentieths. AC1 window glass is a near black film whose alpha is
+/// what it covers; up to 0.4 it is clear glass (stock's OpacityOverride is
+/// 0.3 to 0.4 too), 0.85 and over is as dark as stock glass gets.
+pub fn glass_dark(seen: Option<&crate::car::panes::Look>) -> f32 {
+    let a = seen.map(|l| l.level()).unwrap_or(0.0);
+    let t = ((a - CLEAR_GLASS) / (DARK_OPACITY as f64 - CLEAR_GLASS)).clamp(0.0, 1.0);
+    (t * 20.0).round() as f32 / 20.0
 }
 
-/// Window / gauge glass: the stock glass of that role as it is (the donor's
-/// VehicleGlass / VehicleGlassInterior: every stock EXT_WINDOWS carries a
-/// light tint around 0.53 with alpha 0.235 and OpacityOverride 0.25, every
-/// INT_WINDOWS / INT_WINDSHIELD 0.475 / 0.235). AC1 window glass is a near
-/// black reflector whose alpha is its coverage, so its transmission is
-/// (1 - alpha); the tint is darkened only where that is darker than stock
-/// glass of alpha 0.24 (ours: tinted / privacy glass), never lightened.
-fn glass(tex: &mut Tex, tmpl: &Msg, _m: &Material, diffuse: &str, skin: Option<(&str, &Path)>) -> Msg {
+/// Outside window glass: the stock one, darkened where the mod's is darker,
+/// the way stock cars do it: the tint and the opacity marked as its own, all
+/// else (rain, dirt, reflections) from the common glass. Until 30 Dec 2026
+/// the tint was written and not marked, and the game showed the common one.
+/// Colour is left out: 1 window in 205 AC1 cars has any.
+fn glass(tmpl: &Msg, seen: Option<&crate::car::panes::Look>) -> Msg {
     let mut g = tmpl.clone();
-    let base = crate::io::material::get_prop(&g, "Basecolor", 4).unwrap_or_else(|| vec![0.5, 0.5, 0.5, 0.235]);
-    let a = tex.image(diffuse, skin.map(|s| s.1)).map(|(img, _, _)| mean(&img)[3]).unwrap_or(0.24);
-    let k = ((1.0 - a.clamp(0.0, 1.0)) / 0.76).clamp(0.35, 1.0);
-    setp(&mut g, "Basecolor", &[base[0] * k, base[1] * k, base[2] * k, base[3]]);
+    let t = glass_dark(seen);
+    if t > 0.0 {
+        let to = |v: f32, dark: f32| v + (dark - v) * t;
+        let c = crate::io::material::get_prop(&g, "Basecolor", 4).unwrap_or_else(|| vec![0.241, 0.295, 0.305, 0.235]);
+        let o = crate::io::material::get_prop(&g, "OpacityOverride", 1).map(|v| v[0]).unwrap_or(0.3);
+        setp(&mut g, "Basecolor", &[to(c[0], DARK_TINT), to(c[1], DARK_TINT), to(c[2], DARK_TINT), c[3]]);
+        setp(&mut g, "OpacityOverride", &[to(o, DARK_OPACITY)]);
+        for n in ["Basecolor", "OpacityOverride"] {
+            crate::io::material::own_prop(&mut g, n);
+        }
+    }
     g
+}
+
+/// How bright (linear) a disc's face comes out: AC1 paints bare steel dark
+/// (0.1 to 0.4 as painted on 90 of 98 materials) and adds the shine by
+/// ksSpecular; an EVO metal is as bright as its picture, and at 0.03 it is a
+/// black disc. Stock pictures are 0.45; less here, AC1's discs are the darker.
+const DISC_FACE: f32 = 0.2;
+
+/// The gain that brings a face of this mean brightness to `DISC_FACE`.
+fn metal_gain(mean: f32) -> f32 {
+    let m = mean.clamp(0.001, 0.999);
+    (DISC_FACE * (1.0 - m) / (m * (1.0 - DISC_FACE))).clamp(1.0, 8.0)
+}
+
+/// A linear channel brightened by `gain` where dark, less where bright: 0 and
+/// 1 stay, a gold hub does not wash out.
+fn bare_metal(v: f32, gain: f32) -> f32 {
+    gain * v / (1.0 + (gain - 1.0) * v)
+}
+
+/// A brake disc: the stock disc shader with AC1's own face, its blurred twin
+/// (blended in by speed), its normal map and its glow. A disc drawn on a
+/// see-through square (the FTruck Volvo FH's) keeps its shape as a cut-out.
+/// Without `txGlow` the emissive map stays empty for `discs::Reach::glow`.
+fn disc(files: &mut Files, tex: &mut Tex, tmpl: &Msg, inp: &MatIn, diffuse: &str, skin: Option<(&str, &Path)>) -> Msg {
+    let m = inp.m;
+    let mut d = tmpl.clone();
+    let face = inp.seen.as_ref().map(|l| l.rgb().iter().copied().fold(0.0, f64::max) as f32).unwrap_or(0.2);
+    let role = Role::Metal((metal_gain(srgb_lin(face)) * 10.0).round() as u32);
+    match tex.get(files, diffuse, role, skin) {
+        Some(p) => {
+            set_slot(&mut d, "Base_BaseColorMap", &p);
+            let blur = m.texture("txBlur").filter(|b| !b.is_empty()).and_then(|b| tex.get(files, b, role, skin)).unwrap_or(p);
+            set_slot(&mut d, "Base_BaseColorMapBlur", &blur);
+            setp(&mut d, "Base_HasBaseColorMapBlur", &[1.0]);
+        }
+        None => {
+            setp(&mut d, "Base_HasBaseColorMap", &[0.0]);
+            setp(&mut d, "Base_HasBaseColorMapBlur", &[0.0]);
+            setp(&mut d, "Base_Basecolor", &[DISC_FACE, DISC_FACE, DISC_FACE, 1.0]);
+        }
+    }
+    for n in ["Base_HasNormalMapBlur", "Base_HasRoughnessMapBlur", "Base_HasMetalnessMapBlur", "Base_HasAmbientOcclusionMapBlur", "Base_HasClearCoatNormalMapBlur"] {
+        setp(&mut d, n, &[0.0]);
+    }
+    for n in ["SpatMap", "SplatMapBlur", "Scuff_IntensityMap", "Base_AnisotropyMap", "Base_MetalnessMap", "Base_RoughnessMap", "Base_AmbientOcclusionMap", "Base_NormalMap", "Base_ClearCoatNormalMap", "Base_EmissiveMap",
+        "Base_NormalMapBlur", "Base_RoughnessMapBlur", "Base_MetalnessMapBlur", "Base_AmbientOcclusionMapBlur", "Base_ClearCoatNormalMapBlur"] {
+        set_slot(&mut d, n, "");
+    }
+    for (slot, has, name) in [("Base_NormalMap", "Base_HasNormalMap", "txNormal"), ("Base_NormalMapBlur", "Base_HasNormalMapBlur", "txNormalBlur")] {
+        if let Some(p) = m.texture(name).filter(|n| !n.is_empty()).and_then(|n| tex.get(files, n, Role::Normal, skin)) {
+            set_slot(&mut d, slot, &p);
+            setp(&mut d, has, &[1.0]);
+            setp(&mut d, "Base_NormalScale", &[1.0]);
+        }
+    }
+    // the stock glow map is a white mask (the shader tints it with the brake
+    // temperature colour); AC1's txGlow is the coloured glow
+    if let Some(g) = m.texture("txGlow").filter(|g| !g.is_empty()).and_then(|g| tex.get(files, g, Role::Mask, skin)) {
+        set_slot(&mut d, "Base_EmissiveMap", &g);
+    }
+    if (m.blend_mode == 1 || m.alpha_tested) && inp.seen.as_ref().is_some_and(|l| l.mean() < 0.98) {
+        if let Some(p) = tex.get(files, diffuse, Role::Cut(500), skin) {
+            set_slot(&mut d, "Base_OpacityMap", &p);
+            setp(&mut d, "Base_HasOpacityMap", &[1.0]);
+            set_blend(&mut d, 2, 0.5);
+        }
+    }
+    // stock: metalness 0.8, roughness 0.2 to 0.4, clear coat 0.25 on 18 of 73
+    setp(&mut d, "Base_Metalness", &[0.8]);
+    setp(&mut d, "Base_Roughness", &[pbr(m, Kind::Disc).rough.clamp(0.3, 0.45)]);
+    setp(&mut d, "Base_ClearCoat", &[0.25]);
+    d
 }
 
 /// One rim / rim-blur batch's material: the stock VehicleRim of that slot
@@ -1761,17 +1891,17 @@ fn glass(tex: &mut Tex, tmpl: &Msg, _m: &Material, diffuse: &str, skin: Option<(
 /// base layer carrying the AC1 rim's colour, normal and roughness maps.
 pub fn build_rim(files: &mut Files, tex: &mut Tex, t: &Templates, m: &Material, skin: Option<(&str, PathBuf)>, slot: RimSlot) -> Msg {
     let kind = if matches!(slot, RimSlot::Rim | RimSlot::Decal) { Kind::Rim } else { Kind::RimBlur };
-    let inp = MatIn { kind, m, interior: false, skin, metallic: false };
+    let inp = MatIn { kind, m, interior: false, skin, metallic: false, seen: None };
     let sk = inp.skin.as_ref().map(|(n, p)| (*n, p.as_path()));
     let diffuse = m.texture("txDiffuse").unwrap_or("").to_string();
     let mut s = generic(files, tex, &t.rim[&slot], &inp, &diffuse, sk, Some(slot));
     if slot == RimSlot::Blur {
-        // the blur disc is see-through where the AC1 texture's alpha says
-        // so, whatever AC1's blend flag (stock: Red/Green/Blue_OpacityMap,
+        // the blur disc is see-through where AC1's alpha (`opacity_slot`)
+        // says so, whatever AC1's blend flag (stock: Red/Green/Blue_OpacityMap,
         // here the base layer's)
-        if let Some((img, _, _)) = tex.image(&diffuse, sk.map(|x| x.1)) {
+        if let Some((name, img)) = tex.opacity(m, sk.map(|x| x.1)) {
             if mean(&img)[3] < 0.98 {
-                if let Some(ap) = tex.get(files, &diffuse, Role::Alpha, sk) {
+                if let Some(ap) = tex.get(files, name, Role::Alpha, sk) {
                     set_slot(&mut s, "Base_OpacityMap", &ap);
                     setp(&mut s, "Base_HasOpacityMap", &[1.0]);
                 }
@@ -1852,15 +1982,16 @@ fn generic(files: &mut Files, tex: &mut Tex, tmpl: &Msg, inp: &MatIn, diffuse: &
     // that is wholly transparent hides its mesh (La Shush Street's
     // OLD_MAN_LEMON_YELLOW bonnet stripes, alpha 0 under ksAlphaRef 0.5 in
     // its skin, showed as grey stripes when only bright textures got here);
-    // a blended multimap's alpha is its detail mask, an alpha-tested one
-    // (ksPerPixelMultiMap_AT) still cuts. Base_Basecolor alpha 0 as on 396 of
+    // a blended multimap's alpha is its detail mask; ksPerPixelMultiMap_AT
+    // and the like cut by the normal map's (`opacity_slot`). Base_Basecolor alpha 0 as on 396 of
     // 400 stock cut-outs (ext_stickers.material): with alpha 1 the opacity
     // map did nothing in game, the stripes stayed and the texels AC1 cuts
     // away (light and vent edges, badges) showed as rainbow noise
-    if let Some(img) = &img {
-        if (!multimap || m.alpha_tested) && (m.alpha_tested || m.blend_mode == 1) && mean(img)[3] < 0.98 {
+    let own_alpha = opacity_slot(m) == "txDiffuse";
+    if let Some((alpha, img)) = tex.opacity(m, skin.map(|x| x.1)) {
+        if (!multimap || m.alpha_tested || !own_alpha) && (m.alpha_tested || m.blend_mode == 1) && mean(&img)[3] < 0.98 {
             let role = if inp.kind == Kind::Banner { Role::Cut((PRINT_ALPHA * 1000.0) as u32) } else { Role::Alpha };
-            if let Some(ap) = tex.get(files, diffuse, role, skin) {
+            if let Some(ap) = tex.get(files, alpha, role, skin) {
                 set_slot(&mut s, "Base_OpacityMap", &ap);
                 setp(&mut s, "Base_HasOpacityMap", &[1.0]);
                 base[3] = 0.0;
@@ -1987,6 +2118,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dark_glass_is_marked_as_its_own_and_clear_glass_left_alone() {
+        let mut stock = Msg::default();
+        stock.set_str(20, "content\\cars\\common_assets\\materials\\EXT_WINDOWS.material");
+        set_prop(&mut stock, "Basecolor", &[0.241, 0.295, 0.305, 0.235]);
+        set_prop(&mut stock, "OpacityOverride", &[0.3]);
+        let own = |m: &Msg| ["Basecolor", "OpacityOverride"].map(|n| crate::io::material::is_own(m, 21, n));
+        let of = |a: f64| crate::car::panes::Look::flat(1.0, a);
+        for clear in [None, Some(of(0.05)), Some(of(0.4))] {
+            assert_eq!(glass(&stock, clear.as_ref()).encode(), stock.encode());
+        }
+        let g = glass(&stock, Some(&of(0.95)));
+        let p = |n: &str, k: usize| crate::io::material::get_prop(&g, n, k).unwrap();
+        assert_eq!((p("Basecolor", 4), p("OpacityOverride", 1)), (vec![0.127, 0.127, 0.127, 0.235], vec![0.85]));
+        assert_eq!(own(&g), [true; 2]);
+        // in between, in between
+        let half = glass(&stock, Some(&of(0.625)));
+        let o = crate::io::material::get_prop(&half, "OpacityOverride", 1).unwrap()[0];
+        assert!((o - 0.575).abs() < 0.02, "{o}");
+    }
+
+    #[test]
+    fn a_dark_disc_face_comes_up_and_a_gold_hub_does_not_wash_out() {
+        // the RSS Mercer's disc: 0.19 as painted on the ring, gold (0.67) on the hub
+        let g = metal_gain(srgb_lin(0.27));
+        assert!((bare_metal(srgb_lin(0.27), g) - DISC_FACE).abs() < 0.01);
+        assert!(bare_metal(srgb_lin(0.67), g) < 0.75);
+        assert_eq!((bare_metal(0.0, g), bare_metal(1.0, g)), (0.0, 1.0));
+        // a bright picture stays as it is, a black one is not blown up without end
+        assert_eq!((metal_gain(0.5), metal_gain(0.0)), (1.0, 8.0));
+    }
+
+    #[test]
     fn a_light_map_is_black_where_nothing_is_lit() {
         let px = |c: [u8; 4], cut| { let g = glow_image(&Image { w: 1, h: 1, px: c.to_vec() }, cut); [g.px[0], g.px[1], g.px[2], g.px[3]] };
         // the Street's blue screen and the noise round its RS logo
@@ -2099,6 +2262,21 @@ mod tests {
         assert_eq!(m.varint(2), None);
     }
 
+    #[test]
+    fn the_normal_map_says_what_shows_where_ac1_reads_it_there() {
+        let with = |shader: &str, nm: &str| Material { textures: vec![("txDiffuse".into(), "a.dds".into()), ("txNormal".into(), nm.into())], ..mat("bolts_at", shader) };
+        for s in ["ksPerPixelNM", "ksPerPixelMultiMap_AT", "ksPerPixelMultiMap_AT_NMDetail"] {
+            assert_eq!(opacity_slot(&with(s, "nm.dds")), "txNormal");
+            assert_eq!(opacity_slot(&with(s, "")), "txDiffuse");
+        }
+        for s in ["ksPerPixelAT_NM", "ksPerPixelAT", "ksPerPixelNM_UVMult", "ksPerPixelNM_UV2", "ksPerPixelMultiMap", "ksBrakeDisc"] {
+            assert_eq!(opacity_slot(&with(s, "nm.dds")), "txDiffuse");
+        }
+        // one black texel, the alpha of a 2 x 1 map
+        let img = with_alpha(&Image { w: 1, h: 1, px: vec![9, 8, 7, 255] }, &Image { w: 2, h: 1, px: vec![128, 128, 255, 0, 128, 128, 255, 200] });
+        assert_eq!((img.w, img.h, img.px), (2, 1, vec![9, 8, 7, 0, 9, 8, 7, 200]));
+    }
+
     fn mat(name: &str, shader: &str) -> Material {
         Material { name: name.into(), shader: shader.into(), blend_mode: 0, alpha_tested: false, depth_mode: 0, props: vec![], textures: vec![] }
     }
@@ -2120,6 +2298,11 @@ mod tests {
         assert_eq!(kind_of(&int, "door_inner", false, false, true, &h), Kind::GaugeGlass);
         h.panes.insert("door_inner".into());
         assert_eq!(kind_of(&int, "door_inner", false, false, true, &h), Kind::Glass);
+        // a cover over the gauges hung outside the cockpit's node
+        let cover = Material { blend_mode: 1, ..mat("glass", "ksPerPixelReflection") };
+        assert_eq!(kind_of(&cover, "pribor_window", false, false, false, &h), Kind::Glass);
+        h.gauges.insert("pribor_window".into());
+        assert_eq!(kind_of(&cover, "pribor_window", false, false, false, &h), Kind::GaugeGlass);
         // words: a misspelt windscreen, Italian windows
         let blended = |n: &str| Material { blend_mode: 1, ..mat(n, "ksPerPixelReflection") };
         for n in ["EXT_WINDSHEILD", "vetri_laterali", "lexan"] {

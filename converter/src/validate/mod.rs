@@ -41,6 +41,7 @@ pub mod rigcheck;
 pub mod camcheck;
 pub mod carpaths;
 pub mod ledcheck;
+pub mod parents;
 pub mod decl;
 pub mod lines;
 
@@ -543,6 +544,10 @@ pub fn car(kspkg: &Path, game: &Game) -> Result<Report> {
     }
     // dash lights the game can switch (ledcheck)
     for e in ledcheck::check(&files) {
+        r.err(e);
+    }
+    // pictures of its own a material's parent hides
+    for e in parents::check(&files, &id) {
         r.err(e);
     }
     // rig: needles, car / driver clips, tyres at rest, wheel-carried bones

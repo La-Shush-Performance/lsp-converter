@@ -45,6 +45,9 @@ pub struct Sec {
     /// instance -> the x ranges (EVO space) of its triangles that are this section's: one of
     /// several mirrors in one mesh (`mirror_slots`); other parts are whole
     pub clip: HashMap<usize, Vec<(f64, f64)>>,
+    /// instance -> which of its triangles are this section's: windows of which some
+    /// are dark (`panes::split_dark`); other parts are whole
+    pub tris: HashMap<usize, Vec<bool>>,
 }
 
 pub struct Plan {
@@ -54,6 +57,13 @@ pub struct Plan {
     /// instances left to the wheel stage (rims, tyres, rim blur)
     pub wheel_parts: Vec<usize>,
     pub notes: Vec<String>,
+}
+
+impl Plan {
+    /// The section of that name.
+    pub fn named(&self, name: &str) -> Option<&Sec> {
+        self.sections.iter().find(|s| s.name == name)
+    }
 }
 
 fn bone(name: &str, parent: &str, local: M4) -> Bone {
@@ -75,7 +85,7 @@ fn centroid(i: &Inst) -> [f64; 3] {
 }
 
 /// An instance's bounds in EVO axes.
-pub(crate) fn evo_bounds(i: &Inst, f: &Frame) -> ([f64; 3], [f64; 3]) {
+pub fn evo_bounds(i: &Inst, f: &Frame) -> ([f64; 3], [f64; 3]) {
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
     for v in 0..i.mesh.vertex_count {
         let p = i.mesh.position(v);
@@ -425,7 +435,9 @@ pub fn plan(k: &Kn5, insts: &[Inst], f: &Frame, h: &Hints, donor_ext_bones: &[Bo
         let kind = materials::kind_of(m, &i.node, i.under == Under::Wheel, i.blur, interior, h);
         // AC1's ksWindscreen is the cockpit side of the windscreen / windows
         // (shown from inside only): the interior's INT_WINDSHIELD / INT_WINDOWS
-        let interior = interior || (kind == Kind::Glass && m.shader.to_lowercase().contains("windscreen"));
+        let interior = interior || (kind == Kind::Glass && m.shader.to_lowercase().contains("windscreen"))
+            // and the clear cover over the gauges, wherever the mod hangs it
+            || kind == Kind::GaugeGlass;
         let (kind, corner) = disc_route(kind, m, i, f, interior, &named);
         if matches!(kind, Kind::Tyre | Kind::Rim | Kind::RimBlur) {
             wheel_parts.push(ii);
@@ -474,13 +486,13 @@ pub fn plan(k: &Kn5, insts: &[Inst], f: &Frame, h: &Hints, donor_ext_bones: &[Bo
                     ext_bone(i.under, corner, kind)
                 }
             });
-            // one batch per mirror, per window role (stock: one EXT_WINDOWS,
-            // one INT_WINDSHIELD, one INT_WINDOWS) and one INT_GLASS
+            // one batch per mirror, per window role (stock: one EXT_WINDOWS, one
+            // INT_WINDSHIELD, one INT_WINDOWS) and one INT_GLASS
             let one = matches!(kind, Kind::Mirror | Kind::Glass | Kind::GaugeGlass);
             let key = (kind, if one { 0 } else { i.material }, interior, name_hint.clone());
             let si = *by_key.entry(key).or_insert_with(|| {
                 let name = if kind == Kind::Mirror || (kind == Kind::Glass && interior) { name_hint.clone() } else { sec_name(kind, interior, &m.name, &mut used) };
-                sections.push(Sec { name, kind, material: i.material, interior, parts: Vec::new(), clip: HashMap::new() });
+                sections.push(Sec { name, kind, material: i.material, interior, parts: Vec::new(), clip: HashMap::new(), tris: HashMap::new() });
                 sections.len() - 1
             });
             sections[si].parts.push((ii, bone_name));
@@ -500,7 +512,7 @@ pub fn plan(k: &Kn5, insts: &[Inst], f: &Frame, h: &Hints, donor_ext_bones: &[Bo
     for (mat, ii, b) in printable {
         let key = (Kind::Banner, mat, false, String::new());
         let si = *by_key.entry(key).or_insert_with(|| {
-            sections.push(Sec { name: sec_name(Kind::Banner, false, "", &mut used), kind: Kind::Banner, material: mat, interior: false, parts: Vec::new(), clip: HashMap::new() });
+            sections.push(Sec { name: sec_name(Kind::Banner, false, "", &mut used), kind: Kind::Banner, material: mat, interior: false, parts: Vec::new(), clip: HashMap::new(), tris: HashMap::new() });
             sections.len() - 1
         });
         sections[si].parts.push((ii, b));
@@ -515,7 +527,7 @@ pub fn plan(k: &Kn5, insts: &[Inst], f: &Frame, h: &Hints, donor_ext_bones: &[Bo
             let si = match sections.iter().position(|s| s.kind == Kind::Glass && s.interior && s.name == role) {
                 Some(x) => x,
                 None => {
-                    sections.push(Sec { name: role.to_string(), kind: Kind::Glass, material: mat, interior: true, parts: Vec::new(), clip: HashMap::new() });
+                    sections.push(Sec { name: role.to_string(), kind: Kind::Glass, material: mat, interior: true, parts: Vec::new(), clip: HashMap::new(), tris: HashMap::new() });
                     sections.len() - 1
                 }
             };
@@ -755,6 +767,11 @@ pub fn fallback_disc(template: Option<&[u8]>, f: &Frame, bones: &[Bone]) -> (Geo
     (g, format!("geometry: no brake disc in the model - stock disc on DISC_xx ({})", from.join(", ")))
 }
 
+/// Single sheets drawn from one side: glass and the prints on it.
+fn sheet(kind: Kind) -> bool {
+    matches!(kind, Kind::Glass | Kind::GaugeGlass | Kind::LampGlass | Kind::Banner)
+}
+
 /// The section's geometry in EVO space.
 fn section_geo(s: &Sec, insts: &[Inst], f: &Frame, bones: &[Bone]) -> (Geo, usize) {
     let idx: HashMap<&str, u16> = bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i as u16)).collect();
@@ -764,7 +781,17 @@ fn section_geo(s: &Sec, insts: &[Inst], f: &Frame, bones: &[Bone]) -> (Geo, usiz
         let m = f.evo_m(&i.world);
         let bi = idx.get(b.as_str()).copied().unwrap_or(0);
         let from = g.idx.len();
-        geometry::append(&mut g, i.mesh, &m, bi);
+        if sheet(s.kind) {
+            geometry::append_glass(&mut g, i.mesh, &m, bi);
+        } else {
+            geometry::append(&mut g, i.mesh, &m, bi);
+        }
+        if let Some(mine) = s.tris.get(ii) {
+            let mut own = (0..i.mesh.index_count() / 3).filter(|t| geometry::tri(i.mesh, *t).is_some()).map(|t| mine[t]);
+            let keep: Vec<u32> = g.idx[from..].chunks_exact(3).filter(|_| own.next() == Some(true)).flatten().copied().collect();
+            g.idx.truncate(from);
+            g.idx.extend(keep);
+        }
         // one of several mirrors in the mesh: only its triangles
         if let Some(r) = s.clip.get(ii) {
             let keep: Vec<u32> = g.idx[from..].chunks_exact(3).filter(|t| {
@@ -813,23 +840,32 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], f
     let wheel = geometry::worlds_of(&p.int_bones).get("STEER_BASE").map(|m| [m[12], m[13], m[14]]).unwrap_or([0.0, 0.75, 0.1]);
     let inside = [0.0, wheel[1] as f32, wheel[2] as f32 - 0.3];
     let mut outer: HashMap<String, Geo> = HashMap::new();
-    let mut to_cockpit = Geo::default();
     let mut extra: Vec<Sec> = Vec::new();
-    for s in p.sections.iter().filter(|s| s.kind == Kind::Glass && !s.interior) {
-        let (mut g, pairs) = section_geo(s, insts, f, &p.ext_bones);
+    // clear and dark together, the dark last: where they lie over each other it stays
+    let mut windows: Vec<&Sec> = p.sections.iter().filter(|s| s.kind == Kind::Glass && !s.interior).collect();
+    windows.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut all = Geo::default();
+    let mut upto = vec![0];
+    for s in &windows {
+        let (g, pairs) = section_geo(s, insts, f, &p.ext_bones);
         pairs_total += pairs;
-        let (int, inn, doubled) = crate::car::panes::one_sheet(&mut g, &inner, inside);
-        if inn + doubled > 0 {
-            notes.push(format!("glass: {} is one sheet facing out, as on stock cars: {inn} triangle(s) faced the driver ({} now the cockpit's glass), {doubled} lay over another sheet", s.name, int.tris()));
-        }
-        if int.tris() > 0 {
-            join(&mut to_cockpit, &int);
-            if extra.is_empty() && !p.sections.iter().any(|x| x.kind == Kind::Glass && x.interior && x.name == "INT_WINDOWS") {
-                extra.push(Sec { name: "INT_WINDOWS".into(), kind: Kind::Glass, material: s.material, interior: true, parts: Vec::new(), clip: HashMap::new() });
-            }
-        }
+        join(&mut all, &g);
+        upto.push(all.tris());
+    }
+    let (keep, to_cockpit, inn, doubled) = crate::car::panes::sheets(&all, &inner, inside);
+    if inn + doubled > 0 {
+        notes.push(format!("glass: EXT_WINDOWS is one sheet facing out, as on stock cars: {inn} triangle(s) faced the driver ({} now the cockpit's glass), {doubled} lay over another sheet", to_cockpit.tris()));
+    }
+    if to_cockpit.tris() > 0 && !p.sections.iter().any(|x| x.kind == Kind::Glass && x.interior && x.name == "INT_WINDOWS") {
+        extra.push(Sec { name: "INT_WINDOWS".into(), kind: Kind::Glass, material: windows[0].material, interior: true, parts: Vec::new(), clip: HashMap::new(), tris: HashMap::new() });
+    }
+    for (n, s) in windows.iter().enumerate() {
+        let mut g = all.clone();
+        crate::car::panes::only(&mut g, &keep.iter().enumerate().map(|(t, k)| *k && (upto[n]..upto[n + 1]).contains(&t)).collect::<Vec<_>>());
         outer.insert(s.name.clone(), g);
     }
+    // how far out each wheel's disc reaches, for the ones without a glow of their own
+    let discs = crate::car::discs::Reach::of(p.sections.iter().filter(|s| s.kind == Kind::Disc && !s.interior).map(|s| section_geo(s, insts, f, &p.ext_bones).0), &p.ext_bones);
     for s in p.sections.iter().chain(&extra) {
         let m = &k.materials[s.material];
         let bones = if s.interior { &p.int_bones } else { &p.ext_bones };
@@ -875,12 +911,17 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], f
             }
         } else {
             let skin = default_skin.clone();
-            let inp = MatIn { kind: s.kind, m, interior: s.interior, metallic: default_skin.as_ref().map(|(n, _)| crate::car::skins::is_metallic(n)).unwrap_or(false), skin };
-            let mm = if s.kind == Kind::Glass && s.name == "INT_WINDSHIELD" {
-                materials::glass_on(tex, &t.windshield_int, m, inp.skin.as_ref().map(|(n, p)| (*n, p.as_path())))
+            let seen = crate::car::panes::seen(s, insts, k, tex, skin.as_ref().map(|(_, p)| p.as_path()));
+            let inp = MatIn { kind: s.kind, m, interior: s.interior, seen, metallic: default_skin.as_ref().map(|(n, _)| crate::car::skins::is_metallic(n)).unwrap_or(false), skin };
+            let mut mm = if s.kind == Kind::Glass && s.name == "INT_WINDSHIELD" {
+                t.windshield_int.clone()
             } else {
                 materials::build(files, tex, t, &inp)
             };
+            if s.kind == Kind::Disc && crate::io::material::get_slot(&mm, "Base_EmissiveMap").is_none() {
+                let ring = tex.made(files, &format!("{}_glow_ring", s.name.to_lowercase()), &discs.glow(&geo));
+                crate::io::material::set_slot(&mut mm, "Base_EmissiveMap", &ring);
+            }
             let path = format!("{base}\\materials\\{}.material", s.name);
             files.put(&path, mm.encode());
             path
@@ -900,7 +941,7 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], f
         let (geo, note) = fallback_disc(et.as_deref(), f, &p.ext_bones);
         if geo.tris() > 0 {
             let path = format!("{base}\\materials\\EXT_DISC.material");
-            files.put(&path, t.disc.encode());
+            files.put(&path, t.disc_stock.encode());
             ext_secs.push(Section { name: "EXT_DISC".into(), material: path, geo });
             notes.push(note);
         }
@@ -1032,7 +1073,19 @@ fn author_lods(ext: &mut Built, k0: &Kn5, p: &Plan, f: &Frame, a: &Author) -> Ve
                     secs.len() - 1
                 }
             };
-            geometry::append(&mut secs[si].geo, i.mesh, &f.evo_m(&i.world), bi);
+            if sheet(kind) {
+                geometry::append_glass(&mut secs[si].geo, i.mesh, &f.evo_m(&i.world), bi);
+            } else {
+                geometry::append(&mut secs[si].geo, i.mesh, &f.evo_m(&i.world), bi);
+            }
+        }
+        // clear and dark windows (`panes::split_dark`) are LOD0's panes: the
+        // LOD's own would all come out clear
+        if ext.lods[0].iter().any(|x| x.name == "EXT_WINDOWS_2") {
+            secs.retain(|s| !s.name.starts_with("EXT_WINDOWS"));
+            for s in ext.lods[0].iter().filter(|x| x.name.starts_with("EXT_WINDOWS")) {
+                secs.push(Section { name: s.name.clone(), material: s.material.clone(), geo: geometry::simplify(&s.geo, geometry::EXT_LODS.share(level, tris0)) });
+            }
         }
         let mut unwrapped = Vec::new();
         for s in &mut secs {

@@ -151,7 +151,7 @@ pub fn write(files: &mut Files, base: &str, stem: &str, brand: &str, car: &Car, 
             let mut secs = Vec::new();
             let mut slots = Vec::new();
             for (name, kind, mi, g) in &geo_secs {
-                let inp = MatIn { kind: *kind, m: &k.materials[*mi], interior, skin: skin.clone(), metallic: false };
+                let inp = MatIn { kind: *kind, m: &k.materials[*mi], interior, skin: skin.clone(), metallic: false, seen: None };
                 let mm = materials::build(files, tex, t, &inp);
                 let path = format!("{base}\\materials\\parts\\{stem}_part_{n}\\{name}.material");
                 files.put(&path, mm.encode());

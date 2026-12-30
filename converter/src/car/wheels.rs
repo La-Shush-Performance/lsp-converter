@@ -127,7 +127,7 @@ pub fn bake_tyre(geos: &BTreeMap<usize, Geo>, k: &Kn5, tex: &Tex, skin: Option<&
     let mut layers: Vec<(usize, &Geo, Image, bool)> = Vec::new();
     for (mi, g) in geos {
         let m = &k.materials[*mi];
-        let Some((img, _, _)) = m.texture("txDiffuse").and_then(|d| tex.image(d, skin)) else { continue };
+        let Some(img) = tex.shown(m, skin) else { continue };
         // see-through only as AC1 draws it: blended or alpha-tested (a tyre
         // map's alpha can hold other data: Neonstride's, whose bake came
         // out empty when its alpha marked it a decal)
@@ -747,19 +747,32 @@ fn round_to(v: f64, s: f64) -> f64 {
 /// Split a corner's geometry groups (kn5 material -> geometry) into the
 /// stock batch slots, largest group first: on a rim the main opaque group
 /// is EXT_RIM and everything else EXT_RIM_DECAL; on a blur mesh the main
-/// see-through group (texture alpha, or AC1 blend / alpha test) is
-/// EXT_RIM_BLUR, the main opaque one EXT_RIM_BLUR_STATIC and the next one
-/// EXT_RIM_DECAL_BLUR. Further groups merge into the slot of their kind
-/// (their geometry keeps its UVs; the slot wears its main group's material).
-fn assign(groups: &BTreeMap<usize, Geo>, k: &Kn5, tex: &Tex, skin: Option<&(&str, std::path::PathBuf)>, blur: bool, merged: &mut usize) -> Vec<(RimSlot, usize, Geo)> {
+/// see-through group (AC1 blend or alpha test: anything else AC1 draws
+/// solid, whatever its picture's alpha, a multimap's being its detail mask;
+/// taken for see-through, La Shush Street's rim barrel became the blur disc
+/// and the blur a solid plate over the brakes) is EXT_RIM_BLUR, the main
+/// opaque one EXT_RIM_BLUR_STATIC and the next one EXT_RIM_DECAL_BLUR.
+/// Further groups merge into the slot of their kind (their geometry keeps
+/// its UVs; the slot wears its main group's material), a solid one never
+/// into a see-through slot, whose picture would cut it, and small ones (a
+/// hub's 98 triangles took the Street's centre logos' slot) not into the
+/// slot a sticker needs.
+fn assign(groups: &BTreeMap<usize, Geo>, k: &Kn5, blur: bool, merged: &mut usize) -> Vec<(RimSlot, usize, Geo)> {
     let mut order: Vec<(&usize, &Geo)> = groups.iter().collect();
     order.sort_by_key(|(mi, g)| (std::cmp::Reverse(g.tris()), **mi));
     let see_through = |mi: usize| -> bool {
         let m = &k.materials[mi];
-        let a = m.texture("txDiffuse").and_then(|d| tex.image(d, skin.map(|s| s.1.as_path()))).map(|(img, _, _)| materials::mean(&img)[3]).unwrap_or(1.0);
-        m.blend_mode == 1 || m.alpha_tested || a < 0.9
+        m.blend_mode == 1 || m.alpha_tested
     };
     let mut out: Vec<(RimSlot, usize, Geo)> = Vec::new();
+    // the slot a solid group beside the main one goes to
+    let (all, beside) = (order.iter().map(|x| x.1.tris()).sum::<usize>(), order.iter().filter(|x| !see_through(*x.0)).skip(1).map(|x| x.1.tris()).sum::<usize>());
+    let stickers = order.iter().filter(|x| see_through(*x.0)).count() > blur as usize && beside * 10 < all;
+    let solid = |main: RimSlot, extra: RimSlot, out: &[(RimSlot, usize, Geo)]| match out.iter().find(|x| x.0 == extra) {
+        _ if stickers => main,
+        Some(x) if see_through(x.1) => main,
+        _ => extra,
+    };
     let mut put = |slot: RimSlot, mi: usize, g: &Geo, out: &mut Vec<(RimSlot, usize, Geo)>| {
         match out.iter_mut().find(|x| x.0 == slot) {
             Some(x) => {
@@ -773,7 +786,13 @@ fn assign(groups: &BTreeMap<usize, Geo>, k: &Kn5, tex: &Tex, skin: Option<&(&str
         // the main rim: the largest group that is not a see-through decal
         let main = order.iter().find(|(mi, _)| !see_through(**mi)).or(order.first()).map(|(mi, _)| **mi);
         for (mi, g) in &order {
-            let slot = if Some(**mi) == main { RimSlot::Rim } else { RimSlot::Decal };
+            let slot = if Some(**mi) == main {
+                RimSlot::Rim
+            } else if see_through(**mi) || main.is_some_and(see_through) {
+                RimSlot::Decal
+            } else {
+                solid(RimSlot::Rim, RimSlot::Decal, &out)
+            };
             put(slot, **mi, g, &mut out);
         }
     } else {
@@ -783,7 +802,7 @@ fn assign(groups: &BTreeMap<usize, Geo>, k: &Kn5, tex: &Tex, skin: Option<&(&str
             } else if !out.iter().any(|x| x.0 == RimSlot::BlurStatic) {
                 RimSlot::BlurStatic
             } else {
-                RimSlot::DecalBlur
+                solid(RimSlot::BlurStatic, RimSlot::DecalBlur, &out)
             };
             put(slot, **mi, g, &mut out);
         }
@@ -825,7 +844,7 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], p
         let blurs = corner_geo(insts, parts, f, c, Kind::RimBlur, k, h, mids[c]);
         // rim mesh: the largest opaque material is EXT_RIM, the rest one
         // EXT_RIM_DECAL (stock rims carry exactly these two)
-        let rim_slots = assign(&rims, k, tex, default_skin.as_ref(), false, &mut merged);
+        let rim_slots = assign(&rims, k, false, &mut merged);
         // blur mesh: the see-through disc EXT_RIM_BLUR, the opaque rest
         // EXT_RIM_BLUR_STATIC (+ one EXT_RIM_DECAL_BLUR); without AC1 blur
         // the static rim is the whole rim (AC1 then shows the rim at every
@@ -833,7 +852,7 @@ pub fn write(files: &mut Files, id: &str, stem: &str, k: &Kn5, insts: &[Inst], p
         let blur_slots = if blurs.is_empty() {
             rim_slots.iter().map(|(s, mi, g)| (if *s == RimSlot::Rim { RimSlot::BlurStatic } else { RimSlot::DecalBlur }, *mi, g.clone())).collect()
         } else {
-            assign(&blurs, k, tex, default_skin.as_ref(), true, &mut merged)
+            assign(&blurs, k, true, &mut merged)
         };
         let main_mi = rim_slots.first().map(|x| x.1).unwrap_or(0);
         for (file, slots, need) in [(format!("{stem}_rim_{lc}"), rim_slots, &[RimSlot::Rim][..]), (format!("{stem}_rim_blur_{lc}"), blur_slots, &[RimSlot::Blur, RimSlot::BlurStatic][..])] {
@@ -1081,6 +1100,28 @@ pub fn mesh_radius(mesh: &[u8]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Solid parts are the rim, blended and cut-out ones its stickers and
+    /// blur disc, and no solid part wears a see-through slot's picture.
+    #[test]
+    fn wheel_parts_go_where_ac1_draws_them() {
+        let mat = |blend_mode: u8, alpha_tested: bool| crate::ac1::kn5::Material { name: String::new(), shader: String::new(), blend_mode, alpha_tested, depth_mode: 0, props: vec![], textures: vec![] };
+        let k = Kn5 { version: 5, textures: vec![], materials: vec![mat(0, false), mat(1, false), mat(0, true), mat(0, false)], root: crate::ac1::kn5::Node { kind: crate::ac1::kn5::NodeKind::Other, name: String::new(), active: true, children: vec![] } };
+        let of = |tris: usize| Geo { idx: vec![0; tris * 3], ..Default::default() };
+        let run = |sizes: &[(usize, usize)], blur: bool| -> BTreeMap<RimSlot, (usize, usize)> {
+            let groups = sizes.iter().map(|(mi, n)| (*mi, of(*n))).collect();
+            assign(&groups, &k, blur, &mut 0).into_iter().map(|(s, mi, g)| (s, (mi, g.tris()))).collect()
+        };
+        // spokes, a cut-out logo, a chrome lip: the lip joins the spokes
+        assert_eq!(run(&[(0, 90), (2, 40), (3, 10)], false), BTreeMap::from([(RimSlot::Rim, (0, 100)), (RimSlot::Decal, (2, 40))]));
+        // spokes, a chrome lip, a logo: the lip keeps its own material
+        assert_eq!(run(&[(0, 90), (3, 40), (2, 10)], false)[&RimSlot::Decal], (3, 50));
+        // a hub's few triangles leave the slot to the logo
+        assert_eq!(run(&[(0, 90), (3, 5), (2, 4)], false), BTreeMap::from([(RimSlot::Rim, (0, 95)), (RimSlot::Decal, (2, 4))]));
+        // a barrel bigger than the blended disc is still the barrel
+        assert_eq!(run(&[(0, 90), (1, 40)], true), BTreeMap::from([(RimSlot::BlurStatic, (0, 90)), (RimSlot::Blur, (1, 40))]));
+        assert_eq!(run(&[(0, 90), (1, 40), (2, 30), (3, 10)], true), BTreeMap::from([(RimSlot::BlurStatic, (0, 100)), (RimSlot::Blur, (1, 40)), (RimSlot::DecalBlur, (2, 30))]));
+    }
 
     /// A tyre whose own UVs are the stock layout bakes back to its map.
     #[test]

@@ -66,6 +66,7 @@ fn glass(car: &Car) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     let frame = Frame::build(car, &k);
     let skin = car.skins.first().map(|s| car.skin_dir(s));
+    h.eye = <[f64; 3]>::try_from(car.ini("car.ini").nums("GRAPHICS", "DRIVEREYES")).ok().map(|e| frame.evo(e));
     out.extend(panes::find(&k, &insts, &frame, &tex, skin.as_deref(), &mut h).into_iter().map(|n| format!("FOUND {n}")));
     let (mut ext, mut int) = (Vec::new(), Vec::new());
     for i in &insts {

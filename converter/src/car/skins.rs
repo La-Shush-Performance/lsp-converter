@@ -254,6 +254,8 @@ pub struct Section<'a> {
     pub material: usize,
     pub interior: bool,
     pub path: &'a str,
+    /// its meshes (the donor's own sections have none)
+    pub plan: Option<&'a crate::car::body::Sec>,
 }
 
 pub struct Out {
@@ -265,7 +267,7 @@ pub struct Out {
 /// `paint_tmpl`: the donor's layered paint material (before the body stage
 /// replaced it).
 #[allow(clippy::too_many_arguments)]
-pub fn write(files: &mut Files, ident: &Identity, car: &Car, k: &Kn5, sections: &[Section], rim_mats: &[(String, usize, materials::RimSlot)], tex: &mut Tex, t: &Templates, paint_tmpl: Option<Msg>, parts: &[crate::car::parts::Part]) -> Result<Out> {
+pub fn write(files: &mut Files, ident: &Identity, car: &Car, k: &Kn5, insts: &[crate::car::geometry::Inst], sections: &[Section], rim_mats: &[(String, usize, materials::RimSlot)], tex: &mut Tex, t: &Templates, paint_tmpl: Option<Msg>, parts: &[crate::car::parts::Part]) -> Result<Out> {
     let base = ident.base();
     let (id, stem) = (ident.id.as_str(), ident.stem.as_str());
     let mut notes = Vec::new();
@@ -311,7 +313,14 @@ pub fn write(files: &mut Files, ident: &Identity, car: &Car, k: &Kn5, sections: 
         for s in &skinnable {
             let m = &k.materials[s.material];
             let differs = match (skin, default) {
-                (Some(sk), Some(d)) if li > 0 => signature(m, sk, tex, &mut sig_cache) != signature(m, d, tex, &mut sig_cache),
+                // windows of several materials share a section (one batch each on stock)
+                (Some(sk), Some(d)) if li > 0 => {
+                    let all: std::collections::BTreeSet<usize> = match s.plan {
+                        Some(p) if s.kind == Kind::Glass => p.parts.iter().map(|p| insts[p.0].material).collect(),
+                        _ => [s.material].into(),
+                    };
+                    all.iter().filter_map(|i| k.materials.get(*i)).any(|m| signature(m, sk, tex, &mut sig_cache) != signature(m, d, tex, &mut sig_cache))
+                }
                 _ => false,
             };
             if li == 0 || !differs {
@@ -321,11 +330,23 @@ pub fn write(files: &mut Files, ident: &Identity, car: &Car, k: &Kn5, sections: 
                 continue;
             }
             let sk = skin.unwrap();
-            let inp = MatIn { kind: s.kind, m, interior: s.interior, skin: Some((sk.folder.as_str(), sk.dir.clone())), metallic: is_metallic(&sk.folder) || is_metallic(&sk.display) };
+            let seen = |sk: &Skin| s.plan.and_then(|p| crate::car::panes::seen(p, insts, k, tex, Some(sk.dir.as_path())));
+            let look = seen(sk);
+            // window glass carries no picture, only how dark it is
+            if s.kind == Kind::Glass && (s.interior || materials::glass_dark(look.as_ref()) == default.map(|d| materials::glass_dark(seen(d).as_ref())).unwrap_or(0.0)) {
+                continue;
+            }
+            let inp = MatIn { seen: look, kind: s.kind, m, interior: s.interior, skin: Some((sk.folder.as_str(), sk.dir.clone())), metallic: is_metallic(&sk.folder) || is_metallic(&sk.display) };
             let mut mm = materials::build(files, tex, t, &inp);
             // lamps, LEDs and lit dash parts, as the first skin's are by now
             if let Some(lit) = files.get(s.path).and_then(|b| Msg::parse(b).ok()) {
                 crate::car::lights::lit_as(files, &lit, s.kind, &mut mm);
+                // a disc glows where the first skin's does
+                if s.kind == Kind::Disc && crate::io::material::get_slot(&mm, "Base_EmissiveMap").is_none() {
+                    if let Some(g) = crate::io::material::get_slot(&lit, "Base_EmissiveMap") {
+                        crate::io::material::set_slot(&mut mm, "Base_EmissiveMap", &g);
+                    }
+                }
             }
             let p = format!("{base}\\skins\\{}\\{}.material", materials::slug(&sk.folder), s.name);
             files.put(&p, mm.encode());

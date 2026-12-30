@@ -41,7 +41,7 @@ use crate::io::kspkg::Pkg;
 
 pub const DONOR_ZIP: &str = "ks_modded_car.zip";
 /// bump when the builder's output changes: cached donors are remade
-pub const BUILDER_VERSION: u32 = 1;
+pub const BUILDER_VERSION: u32 = 2;
 const CAR: &str = "content\\cars\\ks_modded_car\\";
 const STOCK: &str = "content\\cars\\ks_abarth_695_biposto\\";
 const LAYOUT: &str = include_str!("donor_layout.tsv");
@@ -558,6 +558,11 @@ pub(crate) const SINGLE: &[(&str, &[f32])] = &[
     ("Modulation_BaseBaseColor", OFF),
 ];
 
+/// A material's extra layers and maps switched off, one plain base layer left.
+pub(crate) fn single(m: &mut crate::io::pb::Msg) {
+    set_switches(m, SINGLE);
+}
+
 /// A stock material bared to one plain base layer (`bare` + `SINGLE`).
 pub(crate) fn plain(stock: &[u8]) -> Result<crate::io::pb::Msg> {
     let mut m = bare(stock)?;
@@ -659,6 +664,10 @@ pub struct Built {
     pub elec: Vec<u8>,
 }
 
+/// The donor's materials built on a common one that the converter puts values
+/// of its own in: taken as the game shows them, not as the Abarth holds them.
+const AS_SHOWN: [&str; 4] = ["materials/EXT_DISC.material", "materials/EXT_WINDOWS.material", "materials/INT_WINDOWS.material", "materials/INT_WINDSHIELD.material"];
+
 /// Build the donor + refmats in memory from `content`.
 pub fn build(content: &Path) -> Result<Built> {
     let pkg = Pkg::open(content)?;
@@ -699,6 +708,12 @@ pub fn build(content: &Path) -> Result<Built> {
                 _ => bail!("no generator for {rel}"),
             },
             k => bail!("donor layout: unknown kind {k} for {rel}"),
+        };
+        let data = if AS_SHOWN.contains(&rel) {
+            let chain = crate::io::material::chain(crate::io::pb::Msg::parse(&data)?, |p| crate::io::pb::Msg::parse(&read(&pkg, &idx, p).ok()?).ok());
+            crate::io::material::filled(&chain).encode()
+        } else {
+            data
         };
         files.push((format!("{CAR}{}", rel.replace('/', "\\")), data));
     }
