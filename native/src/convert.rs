@@ -54,19 +54,30 @@ fn exe_dir() -> PathBuf {
 
 /// The converter: the copy unpacked from this exe's bundle; then one beside
 /// the exe; then (a run from the source tree) the one this build compiled.
+/// A release (bundle::CONVERTER_BESIDE) only ever takes the one beside it: a
+/// copy an earlier version unpacked would convert without the newest fixes.
 /// ACECM_ACECONV overrides all of them (development).
 pub fn converter() -> Option<PathBuf> {
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os("ACECM_ACECONV") {
         c.push(PathBuf::from(p));
     }
-    c.push(crate::bundle::tools_dir().join("aceconv.exe"));
+    if !crate::bundle::CONVERTER_BESIDE {
+        c.push(crate::bundle::tools_dir().join("aceconv.exe"));
+    }
     c.push(exe_dir().join("aceconv.exe"));
     if let Some(p) = option_env!("ACECM_CONVERTER_BUILT") {
         c.push(PathBuf::from(p));
     }
     c.into_iter().find(|p| p.is_file())
 }
+
+/// What to say when `converter()` finds none.
+const NO_CONVERTER: &str = if crate::bundle::CONVERTER_BESIDE {
+    "aceconv.exe is missing. It has to stay in the same folder as LSP Converter.exe: unzip the whole download again and open the app from that folder. If it disappears again, your antivirus is removing it"
+} else {
+    "the converter is missing from this build"
+};
 
 /// The converter's source revision (converter/UPSTREAM_REV at build time).
 pub const CONVERTER_REV: &str = env!("ACECM_CONVERTER_REV");
@@ -261,7 +272,7 @@ pub(crate) fn game_content() -> PathBuf {
 
 /// A short converter command's stdout lines (ids, earlier conversions).
 pub(crate) fn query(args: &[String]) -> Result<Vec<String>, String> {
-    let conv = converter().ok_or("the converter is missing from this build")?;
+    let conv = converter().ok_or(NO_CONVERTER)?;
     let o = command(&conv, args).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(|e| format!("could not run the converter: {e}"))?;
     if !o.status.success() {
         let e = String::from_utf8_lossy(&o.stderr);
@@ -490,6 +501,8 @@ pub fn info() -> Value {
             "ac1_root": Path::new(&s(&st, "ac1_root")).join("content").join("cars").is_dir()
                 || Path::new(&s(&st, "ac1_root")).join("content").join("tracks").is_dir(),
             "aceconv": conv.is_some(),
+            // why not, in words, for the Convert page
+            "aceconv_why": if conv.is_some() { "" } else { NO_CONVERTER },
             "out_dir": Path::new(&s(&st, "out_dir")).is_dir(),
             "game_content": game_content().is_file(),
             // built from the game on the first conversion (a minute or two)
@@ -1334,7 +1347,7 @@ pub fn start(body: &Value) -> Value {
     let st = settings();
     let ac1 = source_item("cars", &car).unwrap_or_else(|| Path::new(&s(&st, "ac1_root")).join("content").join("cars").join(&car));
     let Some(conv) = converter() else {
-        return json!({"ok": false, "error": "the converter is missing from this build"});
+        return json!({"ok": false, "error": NO_CONVERTER});
     };
     let out = PathBuf::from(s(&st, "out_dir"));
     if !ac1.is_dir() {

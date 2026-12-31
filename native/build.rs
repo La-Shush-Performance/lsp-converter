@@ -39,8 +39,18 @@ fn bundle() {
             println!("cargo:warning=bundle: {name} is missing (THIRD-PARTY-NOTICES.txt: run tools/third-party-notices.ps1)");
         }
     }
-    // the AC1 -> EVO converter (converter/, its own crate), built here
-    if let Some(p) = converter(&repo) {
+    // the AC1 -> EVO converter (converter/, its own crate), built here.
+    // ACECM_CONVERTER_BESIDE=1 (the release build) leaves it out: the zip has
+    // aceconv.exe beside the app instead. An app that carries a second program
+    // packed inside and writes it to disk to run it looks like a dropper to
+    // antivirus: Microsoft's machine learning flagged the 31 Dec 2026 app as
+    // "Wacatac.B!ml", most likely for this (nothing else in it had changed).
+    println!("cargo:rerun-if-env-changed=ACECM_CONVERTER_BESIDE");
+    let beside = std::env::var("ACECM_CONVERTER_BESIDE").map(|v| v == "1").unwrap_or(false);
+    println!("cargo:rustc-env=ACECM_CONVERTER_BESIDE={}", if beside { "1" } else { "0" });
+    if beside {
+        // (nothing to bundle)
+    } else if let Some(p) = converter(&repo) {
         // a run from the source tree (no unpacked bundle) finds it here
         println!("cargo:rustc-env=ACECM_CONVERTER_BUILT={}", p.display());
         files.push(("tools/aceconv.exe".into(), p));

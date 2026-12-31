@@ -136,7 +136,10 @@ async function convertPage() {
 
   // ---- problems first, in words
   if (missing.length) {
-    root.append(el('div', 'cv-banner', '<b>Not ready yet.</b> Can\'t find ' + esc(missing.join(', '))
+    // a lost converter is no path to fix: it says what to do itself
+    const paths = missing.filter((m) => m !== 'the converter');
+    if (!have.aceconv) root.append(el('div', 'cv-banner', '<b>Can\'t convert.</b> ' + esc((have.aceconv_why || 'The converter is missing').replace(/^./, (c) => c === 'a' ? c : c.toUpperCase())) + '.'));
+    if (paths.length) root.append(el('div', 'cv-banner', '<b>Not ready yet.</b> Can\'t find ' + esc(paths.join(', '))
       + '. Fix the paths under <b>Setup</b> below' + (have.game_content ? '' : ' (the EVO game folder is in Settings)') + '.'));
   }
   if (info.game_running) {
@@ -349,7 +352,7 @@ async function convertPage() {
     inputs.game_dir = i;
     sg.append(el('div', 'tiny', 'EVO game folder'), i, tick(have.game_content));
   }
-  row3('Converter', esc(have.aceconv ? ('aceconv' + (info.converter_rev ? ' ' + info.converter_rev : '') + ' · ' + (info.threads_why || '')) : 'missing from this build'), have.aceconv);
+  row3('Converter', esc(have.aceconv ? ('aceconv' + (info.converter_rev ? ' ' + info.converter_rev : '') + ' · ' + (info.threads_why || '')) : 'missing (aceconv.exe)'), have.aceconv);
   row3('From your game', have.donor ? 'the donor car and templates are built'
     : 'built on the first conversion from your EVO install (a minute or two, once)', true);
   {

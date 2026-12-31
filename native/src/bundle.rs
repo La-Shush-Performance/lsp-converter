@@ -9,6 +9,10 @@ use sha2::Digest;
 
 include!(concat!(env!("OUT_DIR"), "/bundle_files.rs"));
 
+/// Is this a build whose converter ships beside the exe, not inside it (the
+/// release zip; see build.rs)?
+pub const CONVERTER_BESIDE: bool = matches!(env!("ACECM_CONVERTER_BESIDE").as_bytes(), b"1");
+
 /// Release builds use the bundle; ACECM_BUNDLE=1 makes a debug build do so.
 pub fn active() -> bool {
     std::env::var("ACECM_REPO").is_err()
@@ -46,6 +50,10 @@ pub fn ensure() {
         return;
     }
     let d = dir();
+    if CONVERTER_BESIDE {
+        // the converter an earlier version unpacked here: never used again
+        let _ = std::fs::remove_file(d.join("tools").join("aceconv.exe"));
+    }
     let want = stamp();
     let stamp_file = d.join("bundle.stamp");
     if std::fs::read_to_string(&stamp_file).map(|s| s.trim() == want).unwrap_or(false) {

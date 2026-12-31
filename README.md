@@ -15,6 +15,8 @@ Runs on Windows 10/11 (Edge WebView2 is included with Windows 11).
 ## Using it
 
 1. Unzip it anywhere and open **LSP Converter.exe**. There's no installer.
+   Keep the folder's files together: `aceconv.exe` beside it is the converter
+   itself.
    It isn't code-signed yet, so Windows may say it "protected your PC":
    click **More info**, then **Run anyway**.
 2. **Convert** lists the cars in your AC install. Pick one, convert it, and
@@ -54,7 +56,8 @@ The version lives in `native/Cargo.toml` and `native/tauri.conf.json`; keep
 them the same. The web UI is in `web/`.
 
 The converter itself (`converter/`, `aceconv`) is its own Rust crate.
-`native/build.rs` builds it and embeds it in the app. It can also be run on
+`native/build.rs` builds it and embeds it in the app; the released zip has it
+beside the app instead (`ACECM_CONVERTER_BESIDE=1`). It can also be run on
 its own (`aceconv car <ac1 car> <out>`, `aceconv check-car <car>`); its
 formats are documented in [`converter/docs/FORMATS.md`](converter/docs/FORMATS.md).
 
