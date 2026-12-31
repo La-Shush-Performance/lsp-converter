@@ -30,6 +30,7 @@ Modified by La Shush Performance from ACECM commit `18b6d272bddb` (see `converte
 - 6 Nov 2026: the About page and README say what La Shush Performance changed in the converter and carry the copyright line. The terms of use say plainly that they don't limit the GPL.
 - 6 Nov 2026: `LICENSE.txt` is the GPL's own text, unchanged, so tools that read licences (GitHub's among them) recognise it. The copyright notices that stood above it, ours and ACECM's word for word, are in `NOTICE.txt`, which the app bundles and its About page shows.
 - 7 Nov 2026: the Convert page finds Assetto Corsa wherever Steam installed it, Setup has a Browse button for its folder, and "Add folder" waits while a folder is being picked. A car in the game converted before the converter's newest fixes is marked "Update available", and a filter shows just those cars.
+- 1 Jan 2027: the released zip has the converter (`aceconv.exe`) as a file beside the app instead of packed inside it (`ACECM_CONVERTER_BESIDE=1`, `native/build.rs`): Microsoft's scanner took the packed form for a virus. The app no longer writes the converter to disk, removes the copy an earlier version unpacked, and says what to do when the file is missing.
 
 ### The converter
 
